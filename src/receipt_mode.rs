@@ -775,9 +775,10 @@ fn load_receipt_signing_key(
 // ---------------------------------------------------------------------------
 
 /// Build the receipt-mode Axum router from an already-constructed `ReceiptState`.
-/// Exposed as `pub` so integration tests can spin up a receipt proxy with
-/// test-controlled keys, DB, and upstream URLs.
-pub fn receipt_router(state: Arc<ReceiptState>) -> Router {
+/// Private — only called by `build_receipt_router` and `run_receipt_proxy` within
+/// this module. Keeping it module-private avoids the `private_interfaces` warning
+/// (Rust requires parameter types to be at least as visible as the function itself).
+fn receipt_router(state: Arc<ReceiptState>) -> Router {
     Router::new()
         .route("/v1/messages", post(handle_messages))
         .route("/v1/chat/completions", post(handle_chat_completions))
