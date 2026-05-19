@@ -2,6 +2,25 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.20.0] - 2026-05-19
+
+### Added
+
+- **Receipt Mode proxy** (`ZEMTIK_MODE=receipt`): a standalone Axum proxy on port 4000 that generates a cryptographic audit trail for any Anthropic API session — no `schema_config.json` required. Every request/response pair is SHA-256 hashed into an RFC6962 Merkle tree leaf; at shutdown, the tree root is signed with Ed25519 and the session receipt is written to SQLite.
+- **`zemtik receipt show --session last`**: displays the most recent completed session receipt — Merkle root, Ed25519 signature, leaf count, and all leaf hashes — in a human-readable box plus raw JSON.
+- **`zemtik receipt setup [--dry-run]`**: installs a launchd plist on macOS to auto-start the receipt proxy at login. `--dry-run` prints the plist path without writing.
+- **`zemtik status`**: shows proxy and session status — whether the proxy is running and whether a session is active, with session ID, leaf count, and uptime.
+- **SSE streaming tee**: response chunks are forwarded to the client in real time while being hashed concurrently in a background task — zero buffering delay for streaming API responses.
+- **SIGTERM graceful shutdown**: `kill`, `docker stop`, and `systemctl stop` now trigger the same session close path as Ctrl-C. Session receipts are never lost on non-interactive shutdown.
+- **New env vars**: `ZEMTIK_SESSION_RECEIPTS_DB_PATH` (default `~/.zemtik/session_receipts.db`), `ZEMTIK_SIGNING_KEY_PATH` (default `~/.zemtik/keys/`).
+- **Receipt label**: `"Audit Receipt v0 — Merkle hash"`. ZK proof upgrade path documented in `docs/RECEIPT_QUICKSTART.md`.
+- **9 new Merkle unit tests**: leaf hash spec (SHA-256(0x00 ‖ req ‖ resp)), zero/one/two/three/four/five leaf trees, determinism, and signed payload encoding.
+- **`docs/RECEIPT_QUICKSTART.md`**: end-to-end guide — setup, making API calls, viewing receipts, Python inclusion proof verification, and the ZK upgrade roadmap.
+
+### Fixed
+
+- **SIGTERM silent loss**: previously, `kill <pid>` (SIGTERM) bypassed `close_session()` and the SQLite write, silently discarding every in-progress receipt. Fixed by adding a `tokio::signal::unix` SIGTERM handler in a `tokio::select!` alongside the existing `ctrl_c()` handler (Unix-only; Windows path unchanged).
+
 ## [0.19.0] - 2026-05-04
 
 ### Added

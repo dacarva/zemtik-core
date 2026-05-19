@@ -1,4 +1,4 @@
-use zemtik::{audit, bundle, config, db, keys, mcp_proxy, openai, prover, proxy, receipts, types, verify};
+use zemtik::{audit, bundle, config, db, keys, mcp_proxy, openai, prover, proxy, receipt_mode, receipts, types, verify};
 use zemtik::config::AggFn;
 
 use std::path::PathBuf;
@@ -57,6 +57,29 @@ enum Commands {
         #[arg(long)]
         id: Option<String>,
     },
+    /// Manage HTTP proxy session receipts
+    Receipt {
+        #[command(subcommand)]
+        action: ReceiptAction,
+    },
+    /// Show ZemtiK proxy status
+    Status,
+}
+
+#[derive(Subcommand)]
+enum ReceiptAction {
+    /// Configure Claude Desktop to use ZemtiK proxy (macOS)
+    Setup {
+        /// Print what would be done without doing it
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Show a session receipt
+    Show {
+        /// Session to show: "last" (default)
+        #[arg(long, default_value = "last")]
+        session: String,
+    },
 }
 
 #[tokio::main]
@@ -69,7 +92,7 @@ async fn main() -> anyhow::Result<()> {
     // Build the config::CliArgs from clap output
     let config_cli = config::CliArgs {
         port: cli.port,
-        circuit_dir: cli.circuit_dir,
+        circuit_dir: cli.circuit_dir.clone(),
         command: match &cli.command {
             Some(Commands::Proxy) => Command::Proxy,
             Some(Commands::Verify { path }) => Command::Verify(path.clone()),
@@ -78,14 +101,31 @@ async fn main() -> anyhow::Result<()> {
             Some(Commands::Mcp { .. }) => Command::Pipeline,
             Some(Commands::McpServe) => Command::Pipeline,
             Some(Commands::ListMcp { .. }) => Command::Pipeline,
+            Some(Commands::Receipt { .. }) => Command::Pipeline,
+            Some(Commands::Status) => Command::Pipeline,
             None => Command::Pipeline,
         },
     };
 
     let app_config = config::AppConfig::load(&config_cli)?;
 
+    // Receipt and Status commands — handled before the proxy/pipeline dispatch
+    match &cli.command {
+        Some(Commands::Receipt { action }) => match action {
+            ReceiptAction::Setup { dry_run } => return receipt_mode::run_receipt_setup(*dry_run),
+            ReceiptAction::Show { session } => return receipt_mode::run_receipt_show(app_config, session),
+        },
+        Some(Commands::Status) => return receipt_mode::run_status(app_config),
+        _ => {}
+    }
+
     match &config_cli.command {
         Command::Proxy => {
+            // Receipt mode: bypass standard proxy, use receipt proxy instead
+            if app_config.mode == zemtik::config::ZemtikMode::Receipt {
+                return receipt_mode::run_receipt_proxy(app_config).await;
+            }
+
             // ZEMTIK_VALIDATE_ONLY=1: run startup validation, print results, exit.
             // Enables pre-demo validation without starting the server:
             //   docker compose run --rm zemtik-proxy env ZEMTIK_VALIDATE_ONLY=1

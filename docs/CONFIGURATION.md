@@ -220,13 +220,41 @@ Set `ZEMTIK_MODE=tunnel` to enable transparent verification mode. See [docs/TUNN
 
 | Variable | Default | Values | Description |
 |----------|---------|--------|-------------|
-| `ZEMTIK_MODE` | `standard` | `standard`, `tunnel` | Operating mode. `tunnel` enables transparent forwarding + background ZK verification. Unrecognized values are rejected at startup. |
+| `ZEMTIK_MODE` | `standard` | `standard`, `tunnel`, `receipt` | Operating mode. `tunnel` enables transparent forwarding + background ZK verification. `receipt` enables the Merkle receipt proxy (no `schema_config.json` required). Unrecognized values are rejected at startup. |
 | `ZEMTIK_TUNNEL_API_KEY` | — | any non-empty string | **Required in tunnel mode.** Proxy refuses to start if unset — this is an acknowledgment that you have designated a separate billing account for verification calls. The value is checked for presence but is not forwarded as a bearer token; the actual API key used for requests comes from the incoming `authorization` header or `OPENAI_API_KEY`. |
 | `ZEMTIK_TUNNEL_MODEL` | `gpt-5.4-nano` | model identifier | Model used by Zemtik's background verification pipeline. |
 | `ZEMTIK_TUNNEL_TIMEOUT_SECS` | `180` | positive integer | Seconds FORK 2 is allowed to run before `match_status=timeout`. |
 | `ZEMTIK_TUNNEL_SEMAPHORE_PERMITS` | `50` | positive integer | Max concurrent background verifications. Excess requests get `x-zemtik-verified: false`. |
 | `ZEMTIK_DASHBOARD_API_KEY` | — | string | If set, `/tunnel/audit`, `/tunnel/audit/csv`, and `/tunnel/summary` require `Authorization: Bearer <key>`. |
 | `ZEMTIK_TUNNEL_AUDIT_DB_PATH` | `~/.zemtik/tunnel_audit.db` | file path | Path to the SQLite audit database (WAL mode, separate from receipts.db). |
+
+### Receipt mode proxy (feat/merkle-receipt)
+
+Set `ZEMTIK_MODE=receipt` to enable the Merkle receipt proxy. Does not require `schema_config.json`. Every request/response pair is SHA-256 hashed, accumulated into an RFC6962 Merkle tree, and signed with Ed25519 at session close. The resulting receipt is persisted to SQLite and viewable with `zemtik receipt show --session last`.
+
+| Variable | Default | Values | Description |
+|----------|---------|--------|-------------|
+| `ZEMTIK_SESSION_RECEIPTS_DB_PATH` | `~/.zemtik/session_receipts.db` | file path | Path to the SQLite session receipts database (WAL mode). |
+| `ZEMTIK_SIGNING_KEY_PATH` | `~/.zemtik/keys/` | directory path | Directory containing the Ed25519 signing keypair (`ed25519_signing_key` + `ed25519_verifying_key`). Keypair is generated on first run if absent. |
+
+CLI commands added by receipt mode:
+
+| Command | Description |
+|---------|-------------|
+| `ZEMTIK_MODE=receipt zemtik proxy` | Start the receipt mode proxy on port 4000. |
+| `zemtik receipt show --session last` | Display the most recent completed session receipt (Merkle root, signature, leaves). |
+| `zemtik receipt setup [--dry-run]` | Install a launchd plist to auto-start the receipt proxy at login (macOS). `--dry-run` prints the plist path without writing. |
+| `zemtik status` | Show proxy and session status (checks whether the proxy is running and whether a session is active). |
+
+HTTP endpoints exposed in receipt mode:
+
+| Endpoint | Description |
+|----------|-------------|
+| `GET /health` | Returns `{"status":"ok","mode":"receipt"}`. |
+| `GET /receipt/status` | Returns current session ID, leaf count, and start time. `{"session":null,"leaves":0,"status":"no_session"}` if idle. |
+| `GET /public-key` | Returns the Ed25519 public key in hex, key ID, host, and generation timestamp. |
+
+See [docs/RECEIPT_QUICKSTART.md](RECEIPT_QUICKSTART.md) for setup, verification, and Python inclusion proof examples.
 
 ### MCP attestation proxy (v0.13.0+)
 
