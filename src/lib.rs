@@ -28,6 +28,7 @@
 pub mod config;
 pub mod error;
 #[doc(hidden)] pub mod proxy;
+#[doc(hidden)] pub mod receipt_mode;
 pub mod types;
 
 // ── Stable re-exports ────────────────────────────────────────────────────────

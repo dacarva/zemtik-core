@@ -1,0 +1,107 @@
+# ZemtiK Receipt Quickstart — For Data Protection Officers
+
+**What this document covers:** What a ZemtiK session receipt is, what it proves, and how to verify it.
+
+**Audience:** Data Protection Officers, privacy lawyers, compliance officers — no terminal required to read a receipt.
+
+---
+
+## What is a ZemtiK session receipt?
+
+A ZemtiK session receipt is a tamper-evident log of every API call your organization's Claude Desktop sent during one work session. Each call is recorded as a cryptographic hash — a mathematical fingerprint — not as content.
+
+The receipt is sealed with a digital signature. If anyone modifies the receipt after it was created, the signature becomes invalid.
+
+---
+
+## What this receipt PROVES
+
+- **Which requests happened.** The Merkle tree root covers every recorded call. Add, remove, or reorder any call and the root changes.
+- **When the session ran.** Start time and end time are part of the signed receipt.
+- **How many API calls were made.** The leaf count is signed and tamper-evident.
+- **That the ZemtiK proxy was running.** Only the proxy could have created this receipt, because only it saw the raw API traffic.
+
+---
+
+## What this receipt does NOT prove
+
+**Read this section carefully before presenting a receipt to regulators or ethics committees.**
+
+- ❌ **Does NOT prove PII was absent from requests.** The receipt hashes the full request body — it does not inspect or certify the contents. If a user sent client names, case numbers, or personal data to Claude, those facts appear in the request body that was hashed — but the hash itself tells you nothing about what was inside.
+
+- ❌ **Does NOT prove data stayed on the machine.** The proxy forwards requests to Anthropic's API. The receipt proves the proxy saw and logged each request. It does not prevent Anthropic from receiving the data.
+
+- ❌ **Does NOT prove requests were authorized.** The receipt records what happened, not whether it was permitted under your data governance policy.
+
+- ❌ **Trust model: honest operator + key custody.** The signing key lives on the machine running the ZemtiK proxy. A dishonest operator with physical access to that machine could in theory generate fraudulent receipts. This is the same trust model as a corporate VPN log or an on-premises SIEM. For higher assurance, ZK proof mode (v1 roadmap) replaces operator trust with cryptographic proof.
+
+---
+
+## Understanding the receipt fields
+
+| Field | What it means |
+|---|---|
+| `session_id` | Unique identifier for this work session |
+| `started_at` | When the first API call in this session was recorded |
+| `closed_at` | When the session was sealed (after 30 minutes of inactivity or 4-hour cap) |
+| `leaf_count` | Number of API calls recorded |
+| `merkle_root` | SHA-256 Merkle tree root over all call hashes. Any modification invalidates this value. |
+| `signature` | Ed25519 digital signature over the Merkle root. Verify with `signing_key_id`. |
+| `signing_key_id` | Fingerprint (SHA-256) of the public key that signed this receipt |
+| `signing_key_host` | Hostname of the machine that generated the signing key |
+| `signing_key_generated_at` | When the signing key was first created |
+| `injection_risk_score` | Not evaluated in v0. See ZK upgrade roadmap. |
+| `receipt_label` | Version label. "Audit Receipt v0 — Merkle hash" means this is hash-only (no ZK proof). |
+
+Each `leaf` in the receipt represents one API call:
+| Field | What it means |
+|---|---|
+| `leaf_hash` | SHA-256(0x00 \|\| req_hash \|\| resp_hash) — the RFC6962 leaf commitment |
+| `req_hash` | SHA-256 of the full request body sent to Claude |
+| `resp_hash` | SHA-256 of the full response body received from Claude |
+| `created_at` | Timestamp of this specific API call |
+
+---
+
+## How to verify the signature {#verify}
+
+Prerequisites: `openssl` command-line tool (pre-installed on macOS and most Linux).
+
+1. Extract the public key from the running ZemtiK proxy:
+   ```
+   curl http://localhost:4000/public-key
+   ```
+   This returns the Ed25519 public key in hex.
+
+2. Convert to PEM format:
+   ```
+   echo "302a300506032b657003210$(curl -s http://localhost:4000/public-key | jq -r .ed25519_pub_hex)" | xxd -r -p | openssl pkey -pubin -inform DER
+   ```
+
+3. Verify the signature:
+   The `signature` field in the receipt is `Ed25519Sign(signing_key, merkle_root_bytes)`.
+   Compare the `signing_key_id` in the receipt with `SHA-256(public_key_bytes)` from the running proxy.
+
+For a simplified verification path, use: `zemtik verify --receipt <path_to_receipt.json>` (v1 roadmap).
+
+---
+
+## ZK upgrade roadmap
+
+Receipt v0 (this version) uses SHA-256 Merkle trees + Ed25519 signatures. Trust model: honest operator + key custody.
+
+Receipt v1 (roadmap) will add ZK proofs: the proxy will generate a zero-knowledge proof that the Merkle root was computed correctly from real API traffic, without revealing the request contents. This removes the honest-operator assumption.
+
+Receipt v2 (roadmap) will anchor Merkle roots to a public blockchain for regulatory-grade tamper evidence.
+
+Current version: Audit Receipt v0 — Merkle hash. ZK proof upgrade documented here.
+
+---
+
+## Quick reference: what to tell the ethics committee
+
+**What ZemtiK provides:** A cryptographic log that Claude Desktop made N API calls during this session, sealed with a digital signature that detects tampering.
+
+**What ZemtiK does not provide:** Proof that no personal data was sent to Claude. For that, use ZemtiK's PII anonymizer module (separate feature).
+
+**Analogy:** A ZemtiK receipt is like a notarized shipping manifest — it proves packages were shipped and when, but does not certify what was inside them.

@@ -1,0 +1,784 @@
+//! Receipt mode — HTTP proxy that intercepts Claude Desktop's Anthropic API calls,
+//! hashes them, and generates RFC6962 Merkle session receipts sealed with Ed25519.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Instant;
+
+use anyhow::Context;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{any, get, post};
+use axum::{Json, Router};
+use bytes::Bytes;
+use chrono::{DateTime, Utc};
+use rusqlite::OptionalExtension;
+use ed25519_dalek::{Signer, SigningKey};
+use rusqlite::Connection;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tokio::sync::Mutex as TokioMutex;
+use uuid::Uuid;
+
+use crate::config::AppConfig;
+use crate::keys::{derive_manifest_signing_keypair, load_or_generate_key};
+
+// ---------------------------------------------------------------------------
+// Internal types
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct Leaf {
+    req_hash: [u8; 32],
+    resp_hash: [u8; 32],
+    leaf_hash: [u8; 32],
+    created_at: DateTime<Utc>,
+}
+
+struct Session {
+    id: String,
+    started_at: DateTime<Utc>,
+    last_activity: Instant,
+    leaves: Vec<Leaf>,
+}
+
+struct ReceiptState {
+    config: Arc<AppConfig>,
+    http_client: reqwest::Client,
+    session: Arc<TokioMutex<Option<Session>>>,
+    signing_key: SigningKey,
+    signing_key_id: String,
+    signing_key_host: String,
+    signing_key_generated_at: String,
+    anthropic_base_url: String,
+    db_conn: Arc<StdMutex<Connection>>,
+}
+
+// ---------------------------------------------------------------------------
+// Merkle tree (RFC6962)
+// ---------------------------------------------------------------------------
+
+fn merkle_leaf(req_hash: &[u8; 32], resp_hash: &[u8; 32]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update([0x00]);
+    hasher.update(req_hash);
+    hasher.update(resp_hash);
+    hasher.finalize().into()
+}
+
+fn merkle_root(leaves: &[[u8; 32]]) -> [u8; 32] {
+    if leaves.is_empty() {
+        return [0u8; 32];
+    }
+    if leaves.len() == 1 {
+        return leaves[0];
+    }
+    let mid = leaves.len().next_power_of_two() / 2;
+    let left = merkle_root(&leaves[..mid]);
+    let right = if mid < leaves.len() {
+        merkle_root(&leaves[mid..])
+    } else {
+        left
+    };
+    let mut hasher = Sha256::new();
+    hasher.update([0x01]);
+    hasher.update(left);
+    hasher.update(right);
+    hasher.finalize().into()
+}
+
+// ---------------------------------------------------------------------------
+// DB helpers
+// ---------------------------------------------------------------------------
+
+fn open_session_receipts_db(db_path: &std::path::Path) -> anyhow::Result<Connection> {
+    if let Some(dir) = db_path.parent() {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("create directory {}", dir.display()))?;
+    }
+    let conn = Connection::open(db_path)
+        .with_context(|| format!("open session_receipts DB at {}", db_path.display()))?;
+    conn.execute_batch("PRAGMA journal_mode=WAL;")
+        .context("enable WAL mode")?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS session_receipts (
+            id TEXT PRIMARY KEY,
+            started_at TEXT NOT NULL,
+            closed_at TEXT NOT NULL,
+            leaf_count INTEGER NOT NULL,
+            merkle_root TEXT NOT NULL,
+            signing_key_id TEXT NOT NULL,
+            signing_key_host TEXT NOT NULL,
+            signing_key_generated_at TEXT NOT NULL,
+            signature TEXT NOT NULL,
+            injection_risk_score REAL
+        );
+        CREATE TABLE IF NOT EXISTS session_leaves (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL,
+            leaf_index INTEGER NOT NULL,
+            leaf_hash TEXT NOT NULL,
+            req_hash TEXT NOT NULL,
+            resp_hash TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );",
+    )
+    .context("create session_receipts tables")?;
+    Ok(conn)
+}
+
+fn write_session_to_db(
+    conn: &Connection,
+    session_id: &str,
+    started_at: &str,
+    closed_at: &str,
+    leaf_count: usize,
+    root_hex: &str,
+    signing_key_id: &str,
+    signing_key_host: &str,
+    signing_key_generated_at: &str,
+    signature_hex: &str,
+    leaves: &[Leaf],
+) -> anyhow::Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO session_receipts
+         (id, started_at, closed_at, leaf_count, merkle_root, signing_key_id,
+          signing_key_host, signing_key_generated_at, signature, injection_risk_score)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,NULL)",
+        rusqlite::params![
+            session_id,
+            started_at,
+            closed_at,
+            leaf_count as i64,
+            root_hex,
+            signing_key_id,
+            signing_key_host,
+            signing_key_generated_at,
+            signature_hex,
+        ],
+    )
+    .context("insert session_receipt")?;
+
+    for (i, leaf) in leaves.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO session_leaves
+             (session_id, leaf_index, leaf_hash, req_hash, resp_hash, created_at)
+             VALUES (?1,?2,?3,?4,?5,?6)",
+            rusqlite::params![
+                session_id,
+                i as i64,
+                hex::encode(leaf.leaf_hash),
+                hex::encode(leaf.req_hash),
+                hex::encode(leaf.resp_hash),
+                leaf.created_at.to_rfc3339(),
+            ],
+        )
+        .context("insert session_leaf")?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Session close logic
+// ---------------------------------------------------------------------------
+
+async fn close_session(state: &Arc<ReceiptState>) {
+    let mut guard = state.session.lock().await;
+    let session = match guard.take() {
+        Some(s) => s,
+        None => return,
+    };
+
+    if session.leaves.is_empty() {
+        return;
+    }
+
+    let leaf_hashes: Vec<[u8; 32]> = session.leaves.iter().map(|l| l.leaf_hash).collect();
+    let root = merkle_root(&leaf_hashes);
+    let root_hex = hex::encode(root);
+
+    let sig = state.signing_key.sign(&root);
+    let sig_hex = hex::encode(sig.to_bytes());
+
+    let closed_at = Utc::now();
+
+    let db = Arc::clone(&state.db_conn);
+    let session_id = session.id.clone();
+    let started_at_str = session.started_at.to_rfc3339();
+    let closed_at_str = closed_at.to_rfc3339();
+    let leaf_count = session.leaves.len();
+    let signing_key_id = state.signing_key_id.clone();
+    let signing_key_host = state.signing_key_host.clone();
+    let signing_key_generated_at = state.signing_key_generated_at.clone();
+    let leaves = session.leaves.clone();
+
+    tokio::task::spawn_blocking(move || {
+        let conn = db.lock().unwrap();
+        if let Err(e) = write_session_to_db(
+            &conn,
+            &session_id,
+            &started_at_str,
+            &closed_at_str,
+            leaf_count,
+            &root_hex,
+            &signing_key_id,
+            &signing_key_host,
+            &signing_key_generated_at,
+            &sig_hex,
+            &leaves,
+        ) {
+            eprintln!("[receipt] DB write failed: {}", e);
+        } else {
+            eprintln!(
+                "[receipt] Session {} closed: {} leaves, root={}...",
+                &session_id[..8],
+                leaf_count,
+                &root_hex[..16]
+            );
+        }
+    })
+    .await
+    .ok();
+}
+
+// ---------------------------------------------------------------------------
+// Axum handlers
+// ---------------------------------------------------------------------------
+
+async fn handle_health() -> impl IntoResponse {
+    Json(json!({"status": "ok", "mode": "receipt"}))
+}
+
+async fn handle_receipt_status(State(state): State<Arc<ReceiptState>>) -> impl IntoResponse {
+    let guard = state.session.lock().await;
+    match &*guard {
+        None => Json(json!({
+            "session": null,
+            "leaves": 0,
+            "status": "no_session"
+        })),
+        Some(s) => Json(json!({
+            "session_id": s.id,
+            "started_at": s.started_at.to_rfc3339(),
+            "leaves": s.leaves.len(),
+            "status": "active"
+        })),
+    }
+}
+
+async fn handle_public_key(State(state): State<Arc<ReceiptState>>) -> impl IntoResponse {
+    let vk = state.signing_key.verifying_key();
+    Json(json!({
+        "ed25519_pub_hex": hex::encode(vk.as_bytes()),
+        "key_id": state.signing_key_id,
+        "host": state.signing_key_host,
+        "generated_at": state.signing_key_generated_at,
+    }))
+}
+
+fn filter_headers(headers: &HeaderMap) -> reqwest::header::HeaderMap {
+    let mut out = reqwest::header::HeaderMap::new();
+    let allowed = ["x-api-key", "anthropic-version", "anthropic-beta", "content-type"];
+    for name in &allowed {
+        if let Some(val) = headers.get(*name) {
+            if let Ok(v) = reqwest::header::HeaderValue::from_bytes(val.as_bytes()) {
+                if let Ok(n) = reqwest::header::HeaderName::from_bytes(name.as_bytes()) {
+                    out.insert(n, v);
+                }
+            }
+        }
+    }
+    out
+}
+
+async fn handle_messages(
+    State(state): State<Arc<ReceiptState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let req_hash: [u8; 32] = Sha256::digest(&body).into();
+
+    let upstream_result = state
+        .http_client
+        .post(format!("{}/v1/messages", state.anthropic_base_url))
+        .headers(filter_headers(&headers))
+        .body(body.to_vec())
+        .send()
+        .await;
+
+    let upstream = match upstream_result {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("[receipt] upstream error: {}", e);
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error": format!("upstream error: {}", e)})),
+            )
+                .into_response();
+        }
+    };
+
+    let status = upstream.status();
+    let resp_headers = upstream.headers().clone();
+
+    let resp_bytes = match upstream.bytes().await {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("[receipt] upstream body read error: {}", e);
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error": format!("upstream read error: {}", e)})),
+            )
+                .into_response();
+        }
+    };
+
+    let resp_hash: [u8; 32] = Sha256::digest(&resp_bytes).into();
+    let lhash = merkle_leaf(&req_hash, &resp_hash);
+
+    let leaf = Leaf {
+        req_hash,
+        resp_hash,
+        leaf_hash: lhash,
+        created_at: Utc::now(),
+    };
+
+    {
+        let mut guard = state.session.lock().await;
+        if guard.is_none() {
+            *guard = Some(Session {
+                id: Uuid::new_v4().to_string(),
+                started_at: Utc::now(),
+                last_activity: Instant::now(),
+                leaves: vec![],
+            });
+        }
+        if let Some(ref mut s) = *guard {
+            s.last_activity = Instant::now();
+            s.leaves.push(leaf);
+        }
+    }
+
+    let axum_status = axum::http::StatusCode::from_u16(status.as_u16())
+        .unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+
+    let mut resp_builder = axum::response::Response::builder().status(axum_status);
+    for (k, v) in &resp_headers {
+        if let (Ok(name), Ok(val)) = (
+            axum::http::HeaderName::from_bytes(k.as_str().as_bytes()),
+            axum::http::HeaderValue::from_bytes(v.as_bytes()),
+        ) {
+            resp_builder = resp_builder.header(name, val);
+        }
+    }
+
+    resp_builder
+        .body(axum::body::Body::from(resp_bytes))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn handle_passthrough(
+    State(state): State<Arc<ReceiptState>>,
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
+    method: axum::http::Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let url = format!("{}{}", state.anthropic_base_url, uri.path_and_query().map(|pq| pq.as_str()).unwrap_or(""));
+
+    let req = state
+        .http_client
+        .request(
+            reqwest::Method::from_bytes(method.as_str().as_bytes()).unwrap_or(reqwest::Method::GET),
+            &url,
+        )
+        .headers(filter_headers(&headers))
+        .body(body.to_vec())
+        .send()
+        .await;
+
+    match req {
+        Ok(r) => {
+            let status = r.status();
+            let resp_headers = r.headers().clone();
+            let bytes = r.bytes().await.unwrap_or_default();
+            let axum_status = axum::http::StatusCode::from_u16(status.as_u16())
+                .unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+            let mut builder = axum::response::Response::builder().status(axum_status);
+            for (k, v) in &resp_headers {
+                if let (Ok(name), Ok(val)) = (
+                    axum::http::HeaderName::from_bytes(k.as_str().as_bytes()),
+                    axum::http::HeaderValue::from_bytes(v.as_bytes()),
+                ) {
+                    builder = builder.header(name, val);
+                }
+            }
+            builder
+                .body(axum::body::Body::from(bytes))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": format!("passthrough error: {}", e)})),
+        )
+            .into_response(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Key loading helper
+// ---------------------------------------------------------------------------
+
+fn load_receipt_signing_key(config: &AppConfig) -> anyhow::Result<(SigningKey, String, String, String)> {
+    let bank_key = load_or_generate_key(&config.keys_dir)
+        .context("load or generate bank signing key")?;
+
+    // bank_key.key.to_vec() gives the 32-byte seed (same as proxy/mod.rs pattern)
+    let seed_vec: Vec<u8> = bank_key.key.to_vec();
+    let seed: [u8; 32] = seed_vec.as_slice().try_into()
+        .context("bank_sk must be exactly 32 bytes")?;
+
+    let (signing_key, verifying_key) = derive_manifest_signing_keypair(&seed)
+        .context("derive manifest signing keypair")?;
+
+    let key_id = hex::encode(Sha256::digest(verifying_key.as_bytes()));
+
+    let host = std::process::Command::new("hostname")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .unwrap_or_else(|_| "unknown".to_owned());
+
+    let key_path = config.keys_dir.join("bank_sk");
+    let generated_at = std::fs::metadata(&key_path)
+        .and_then(|m| m.modified())
+        .map(|t| {
+            let dt: DateTime<Utc> = t.into();
+            dt.to_rfc3339()
+        })
+        .unwrap_or_else(|_| Utc::now().to_rfc3339());
+
+    Ok((signing_key, key_id, host, generated_at))
+}
+
+// ---------------------------------------------------------------------------
+// Public entry points
+// ---------------------------------------------------------------------------
+
+/// Start the receipt proxy on :4000.
+pub async fn run_receipt_proxy(config: AppConfig) -> anyhow::Result<()> {
+    let (signing_key, key_id, host, generated_at) = load_receipt_signing_key(&config)
+        .context("hard-fail: cannot load signing key for receipt mode")?;
+
+    let anthropic_base_url = std::env::var("ANTHROPIC_BASE_URL")
+        .unwrap_or_else(|_| "https://api.anthropic.com".to_owned());
+
+    let db_conn = open_session_receipts_db(&config.session_receipts_db_path)
+        .context("open session_receipts DB")?;
+
+    let session = Arc::new(TokioMutex::new(None::<Session>));
+    let db_conn = Arc::new(StdMutex::new(db_conn));
+
+    let state = Arc::new(ReceiptState {
+        config: Arc::new(config.clone()),
+        http_client: reqwest::Client::new(),
+        session: Arc::clone(&session),
+        signing_key,
+        signing_key_id: key_id.clone(),
+        signing_key_host: host.clone(),
+        signing_key_generated_at: generated_at.clone(),
+        anthropic_base_url: anthropic_base_url.clone(),
+        db_conn,
+    });
+
+    // Background session expiry task
+    {
+        let state_bg = Arc::clone(&state);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+            loop {
+                interval.tick().await;
+                let should_close = {
+                    let guard = state_bg.session.lock().await;
+                    match &*guard {
+                        None => false,
+                        Some(s) => {
+                            let idle = s.last_activity.elapsed().as_secs();
+                            let session_age_secs = Utc::now().signed_duration_since(s.started_at).num_seconds() as u64;
+                            idle > 30 * 60 || session_age_secs > 4 * 3600
+                        }
+                    }
+                };
+                if should_close {
+                    eprintln!("[receipt] Session expired — closing");
+                    close_session(&state_bg).await;
+                }
+            }
+        });
+    }
+
+    let app = Router::new()
+        .route("/v1/messages", post(handle_messages))
+        .route("/health", get(handle_health))
+        .route("/receipt/status", get(handle_receipt_status))
+        .route("/public-key", get(handle_public_key))
+        .fallback(any(handle_passthrough))
+        .with_state(Arc::clone(&state));
+
+    let bind_addr = format!("127.0.0.1:{}", config.proxy_port);
+    eprintln!("[receipt] ZemtiK receipt proxy listening on http://{}", bind_addr);
+    eprintln!("[receipt] Upstream: {}", anthropic_base_url);
+    eprintln!("[receipt] Signing key: {}...", &key_id[..16]);
+
+    let listener = tokio::net::TcpListener::bind(&bind_addr)
+        .await
+        .with_context(|| format!("bind to {}", bind_addr))?;
+
+    let shutdown = async {
+        let _ = tokio::signal::ctrl_c().await;
+        eprintln!("\n[receipt] Shutting down — closing current session...");
+    };
+
+    let state_shutdown = Arc::clone(&state);
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            shutdown.await;
+            close_session(&state_shutdown).await;
+        })
+        .await
+        .context("axum serve")?;
+
+    Ok(())
+}
+
+/// Configure Claude Desktop to use ZemtiK proxy (macOS LaunchAgent).
+pub fn run_receipt_setup(dry_run: bool) -> anyhow::Result<()> {
+    let home = dirs::home_dir().context("could not resolve home directory")?;
+    let plist_path = home.join("Library/LaunchAgents/com.zemtik.receipt.plist");
+
+    let plist_content = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.zemtik.receipt</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/launchctl</string>
+        <string>setenv</string>
+        <string>ANTHROPIC_BASE_URL</string>
+        <string>http://localhost:4000</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+</dict>
+</plist>
+"#;
+
+    if dry_run {
+        println!("[dry-run] Would write plist to: {}", plist_path.display());
+        if plist_path.exists() {
+            println!("[dry-run] Would unload existing plist first");
+        }
+        println!("[dry-run] Would load plist with launchctl");
+        println!("[dry-run] Plist content:\n{}", plist_content);
+        return Ok(());
+    }
+
+    if plist_path.exists() {
+        println!("Unloading existing plist...");
+        let _ = std::process::Command::new("launchctl")
+            .args(["unload", &plist_path.to_string_lossy()])
+            .status();
+    }
+
+    if let Some(dir) = plist_path.parent() {
+        std::fs::create_dir_all(dir).context("create LaunchAgents directory")?;
+    }
+    std::fs::write(&plist_path, plist_content)
+        .with_context(|| format!("write plist to {}", plist_path.display()))?;
+
+    let load_status = std::process::Command::new("launchctl")
+        .args(["load", &plist_path.to_string_lossy()])
+        .status()
+        .context("run launchctl load")?;
+
+    if !load_status.success() {
+        anyhow::bail!("launchctl load failed with status {}", load_status);
+    }
+
+    println!("Configuration applied. Restart Claude Desktop to activate.");
+    Ok(())
+}
+
+/// Show a completed session receipt.
+pub fn run_receipt_show(config: AppConfig, session_spec: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        session_spec == "last",
+        "Only 'last' is supported in v0; got {:?}",
+        session_spec
+    );
+
+    let conn = open_session_receipts_db(&config.session_receipts_db_path)
+        .context("open session_receipts DB")?;
+
+    type SessionRow = (String, String, String, i64, String, String, String, String, String);
+    let result: Option<SessionRow> =
+        conn.query_row(
+            "SELECT id, started_at, closed_at, leaf_count, merkle_root,
+                    signing_key_id, signing_key_host, signing_key_generated_at, signature
+             FROM session_receipts ORDER BY closed_at DESC LIMIT 1",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, String>(8)?,
+                ))
+            },
+        )
+        .optional()
+        .context("query last session")?;
+
+    let (id, started_at, closed_at, leaf_count, root, key_id, key_host, key_gen_at, signature): SessionRow =
+        match result {
+            Some(r) => r,
+            None => {
+                println!("No completed session receipts found.");
+                println!("Run `ZEMTIK_MODE=receipt zemtik proxy` and make some API calls first.");
+                return Ok(());
+            }
+        };
+
+    let key_id_short = if key_id.len() >= 8 { &key_id[..8] } else { &key_id };
+
+    println!("╔══════════════════════════════════════════════════════╗");
+    println!("║  ZemtiK Session Receipt — Audit Receipt v0           ║");
+    println!("╠══════════════════════════════════════════════════════╣");
+    println!("║  Status:     COMPLETE                                ║");
+    println!("║  Session:    {} -> {}  ║", &started_at[..10], &closed_at[..10]);
+    println!("║  Requests:   {} API calls recorded                ║", leaf_count);
+    println!("║  Content:    Not stored (hash-only, NO_PLAINTEXT)    ║");
+    println!("║  Signed by:  Key {}... (generated on {}  ║", key_id_short, &key_host[..key_host.len().min(16)]);
+    println!("║              at {})                       ║", &key_gen_at[..19]);
+    println!("║  Trust model: Honest operator + key custody          ║");
+    println!("║              (see docs/RECEIPT_QUICKSTART.md)        ║");
+    println!("╚══════════════════════════════════════════════════════╝");
+    println!();
+    println!("injection_risk_score: null (not evaluated in v0 — see docs/RECEIPT_QUICKSTART.md)");
+    println!("Verify: https://github.com/dacarva/zemtik-core/blob/main/docs/RECEIPT_QUICKSTART.md#verify");
+    println!();
+
+    // Fetch leaves
+    let mut stmt = conn.prepare(
+        "SELECT leaf_index, leaf_hash, req_hash, resp_hash, created_at
+         FROM session_leaves WHERE session_id = ?1 ORDER BY leaf_index",
+    )?;
+    let leaves: Vec<Value> = stmt
+        .query_map([&id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })?
+        .filter_map(|r| r.ok())
+        .map(|(idx, lhash, rh, resph, ca)| {
+            json!({
+                "leaf_index": idx,
+                "leaf_hash": lhash,
+                "req_hash": rh,
+                "resp_hash": resph,
+                "created_at": ca,
+            })
+        })
+        .collect();
+
+    let receipt_json = json!({
+        "receipt_label": "Audit Receipt v0 — Merkle hash",
+        "session_id": id,
+        "started_at": started_at,
+        "closed_at": closed_at,
+        "leaf_count": leaf_count,
+        "merkle_root": root,
+        "signing_key_id": key_id,
+        "signing_key_host": key_host,
+        "signing_key_generated_at": key_gen_at,
+        "signature": signature,
+        "injection_risk_score": null,
+        "leaves": leaves,
+    });
+
+    println!("{}", serde_json::to_string_pretty(&receipt_json)?);
+    Ok(())
+}
+
+/// Check proxy health at http://127.0.0.1:4000/receipt/status.
+pub fn run_status(_config: AppConfig) -> anyhow::Result<()> {
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/tmp"));
+    let plist_path = home.join("Library/LaunchAgents/com.zemtik.receipt.plist");
+    let plist_status = if plist_path.exists() {
+        "installed"
+    } else {
+        "not installed (run: zemtik receipt setup)"
+    };
+
+    println!("LaunchAgent: {}", plist_status);
+
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(1))
+        .build()
+        .context("build reqwest blocking client")?;
+
+    let send_result = client.get("http://127.0.0.1:4000/receipt/status").send();
+    match send_result {
+        Ok(resp) => {
+            let status_json: Value = resp.json::<Value>().unwrap_or_else(|_| json!({}));
+            println!("Proxy: running");
+            let leaves: i64 = status_json.get("leaves").and_then(|v: &Value| v.as_i64()).unwrap_or(0);
+            let session_status: &str = status_json.get("status").and_then(|v: &Value| v.as_str()).unwrap_or("unknown");
+
+            println!("┌──────────────────────────────────┐");
+            println!("│  Receipt Proxy Status            │");
+            println!("├──────────────────────────────────┤");
+            println!("│  Status:   {:<22} │", session_status);
+            if let Some(sid) = status_json.get("session_id").and_then(|v: &Value| v.as_str()) {
+                let display = &sid[..sid.len().min(22)];
+                println!("│  Session:  {:<22} │", display);
+            }
+            if let Some(started) = status_json.get("started_at").and_then(|v: &Value| v.as_str()) {
+                let display = &started[..started.len().min(22)];
+                println!("│  Started:  {:<22} │", display);
+            }
+            println!("│  Leaves:   {:<22} │", leaves);
+            println!("└──────────────────────────────────┘");
+
+            if leaves == 0 && session_status != "no_session" {
+                println!();
+                println!("Hint: No API calls recorded yet. Ensure ANTHROPIC_BASE_URL=http://localhost:4000");
+                println!("      is set in Claude Desktop's environment (run: zemtik receipt setup).");
+            }
+        }
+        Err(ref e) if e.is_connect() => {
+            println!("Proxy: not running");
+            println!();
+            println!("Start the proxy with:");
+            println!("  ZEMTIK_MODE=receipt zemtik proxy");
+            println!();
+            println!("Then configure Claude Desktop:");
+            println!("  zemtik receipt setup");
+        }
+        Err(e) => {
+            println!("Proxy: error — {}", e);
+        }
+    }
+    Ok(())
+}
