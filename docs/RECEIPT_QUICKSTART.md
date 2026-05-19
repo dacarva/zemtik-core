@@ -1,8 +1,8 @@
-# ZemtiK Receipt Quickstart — For Data Protection Officers
+# ZemtiK Receipt Quickstart — For Data Protection Officers and Developers
 
-**What this document covers:** What a ZemtiK session receipt is, what it proves, and how to verify it.
+**What this document covers:** What a ZemtiK session receipt is, what it proves, how to route clients through the proxy, and how to verify a receipt.
 
-**Audience:** Data Protection Officers, privacy lawyers, compliance officers — no terminal required to read a receipt.
+**Audience:** Data Protection Officers, privacy lawyers, compliance officers, and developers using Cursor or Windsurf — no deep technical knowledge required to read a receipt.
 
 ---
 
@@ -11,6 +11,53 @@
 A ZemtiK session receipt is a tamper-evident log of every API call your organization's Claude Desktop sent during one work session. Each call is recorded as a cryptographic hash — a mathematical fingerprint — not as content.
 
 The receipt is sealed with a digital signature. If anyone modifies the receipt after it was created, the signature becomes invalid.
+
+---
+
+## Cursor & Windsurf Developer Setup
+
+ZemtiK receipt mode intercepts both Anthropic (`/v1/messages`) and OpenAI (`/v1/chat/completions`) requests, so it works out-of-the-box with any AI coding assistant.
+
+### Step 1 — Start the receipt proxy
+
+```bash
+ZEMTIK_MODE=receipt zemtik proxy
+# Proxy listening on http://127.0.0.1:4000
+```
+
+### Step 2 — Point your IDE at the proxy
+
+**Cursor:**
+`Settings → Features → OpenAI → Override Base URL` → `http://localhost:4000`
+
+The field is labelled "OpenAI base URL" but applies to any OpenAI-compatible endpoint. ZemtiK's proxy accepts both Claude and OpenAI request formats on the same port.
+
+**Windsurf:**
+`Settings → AI Provider → Base URL` → `http://localhost:4000`
+
+**Claude Desktop:**
+Run `zemtik receipt setup` (macOS) to install a LaunchAgent that sets `ANTHROPIC_BASE_URL=http://localhost:4000` at login.
+
+### Step 3 — Confirm calls are being recorded
+
+```bash
+curl http://localhost:4000/receipt/status
+```
+
+Example response after a few API calls:
+
+```json
+{
+  "session_id": "4a7f2c1d-...",
+  "started_at": "2026-05-19T14:00:00Z",
+  "leaves": 5,
+  "anthropic_leaves": 3,
+  "openai_leaves": 2,
+  "status": "active"
+}
+```
+
+`anthropic_leaves` counts Claude Desktop and Claude-model requests; `openai_leaves` counts Cursor, Windsurf, and GPT-model requests. Both providers share the same Merkle tree and the same signed receipt.
 
 ---
 
@@ -58,9 +105,10 @@ Each `leaf` in the receipt represents one API call:
 | Field | What it means |
 |---|---|
 | `leaf_hash` | SHA-256(0x00 \|\| req_hash \|\| resp_hash) — the RFC6962 leaf commitment |
-| `req_hash` | SHA-256 of the full request body sent to Claude |
-| `resp_hash` | SHA-256 of the full response body received from Claude |
+| `req_hash` | SHA-256 of the full request body sent to the LLM |
+| `resp_hash` | SHA-256 of the full response body received from the LLM |
 | `created_at` | Timestamp of this specific API call |
+| `provider` | Which upstream handled this call: `anthropic` (Claude Desktop, /v1/messages) or `openai` (Cursor, Windsurf, /v1/chat/completions) |
 
 ---
 
@@ -83,9 +131,19 @@ Prerequisites: `openssl` command-line tool (pre-installed on macOS and most Linu
 3. Verify the signature:
    The `signature` field in the receipt is `Ed25519Sign(signing_key, payload)` where the canonical payload is:
    ```
-   merkle_root (32 bytes) || session_id (UTF-8 bytes) || leaf_count (8 bytes, little-endian u64)
+   merkle_root       (32 bytes, raw)
+   || session_id     (UTF-8 bytes, variable length)
+   || leaf_count     (8 bytes, little-endian u64)
+   || "anthropic:"   (9 bytes, ASCII literal)
+   || anthropic_count (8 bytes, little-endian u64)
+   || "openai:"      (7 bytes, ASCII literal)
+   || openai_count   (8 bytes, little-endian u64)
    ```
+   `anthropic_count` and `openai_count` are the number of leaves from each provider. They can be derived by counting leaf entries with `"provider": "anthropic"` and `"provider": "openai"` in the receipt JSON.
+
    To verify, construct the payload from the receipt fields in that order, then verify the `signature` against it using the public key identified by `signing_key_id`.
+
+   **Note:** Receipts generated before v0.21.0 used the shorter payload format `merkle_root || session_id || leaf_count` and will not verify against this extended format. The `receipt_label` field identifies v0 receipts from both eras.
 
    To confirm the key identity: `signing_key_id` in the receipt is `SHA-256(raw_verifying_key_bytes)`.
    Compare it against `SHA-256` of the 32-byte raw key (not the DER-wrapped form).
