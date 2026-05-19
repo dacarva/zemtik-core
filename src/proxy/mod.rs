@@ -396,8 +396,14 @@ pub async fn build_proxy_router(config: AppConfig) -> anyhow::Result<Router> {
             .route("/receipts", get(handle_receipts_list))
             .route("/verify/{id}", get(handle_verify))
             .route("/{*path}", any(crate::tunnel::handle_tunnel_passthrough)),
-        // Receipt mode uses a separate proxy (run_receipt_proxy) — this arm is unreachable.
-        ZemtikMode::Receipt => unreachable!("Receipt mode bypasses build_proxy_router"),
+        // Receipt mode uses a separate proxy (run_receipt_proxy) — this function
+        // should never be called with Receipt mode. Return an explicit error
+        // instead of panicking so callers get a recoverable failure.
+        ZemtikMode::Receipt => {
+            return Err(anyhow::anyhow!(
+                "build_proxy_router is unavailable in ZEMTIK_MODE=receipt — use receipt_mode::run_receipt_proxy"
+            ));
+        }
     };
     let app = app.layer(cors).with_state(state);
 

@@ -127,6 +127,29 @@ fn open_session_receipts_db(db_path: &std::path::Path) -> anyhow::Result<Connect
 
     conn.execute_batch("PRAGMA journal_mode=WAL;")
         .context("enable WAL mode")?;
+
+    // Harden WAL sidecars too (created after PRAGMA journal_mode=WAL).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = std::fs::Permissions::from_mode(0o600);
+        for suffix in &["-wal", "-shm"] {
+            let sidecar = {
+                let mut p = db_path.to_path_buf();
+                let name = p
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                p.set_file_name(format!("{}{}", name, suffix));
+                p
+            };
+            if sidecar.exists() {
+                std::fs::set_permissions(&sidecar, perms.clone())
+                    .with_context(|| format!("set 600 permissions on {}", sidecar.display()))?;
+            }
+        }
+    }
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS session_receipts (
             id TEXT PRIMARY KEY,
@@ -155,52 +178,53 @@ fn open_session_receipts_db(db_path: &std::path::Path) -> anyhow::Result<Connect
     Ok(conn)
 }
 
-fn write_session_to_db(
-    conn: &Connection,
-    session_id: &str,
-    started_at: &str,
-    closed_at: &str,
+/// Grouped parameters for a session DB write (avoids the 11-arg clippy limit).
+struct SessionWriteParams<'a> {
+    session_id: &'a str,
+    started_at: &'a str,
+    closed_at: &'a str,
     leaf_count: usize,
-    root_hex: &str,
-    signing_key_id: &str,
-    signing_key_host: &str,
-    signing_key_generated_at: &str,
-    signature_hex: &str,
-    leaves: &[Leaf],
-) -> anyhow::Result<()> {
-    // Wrap receipt row + all leaves in a single transaction.
-    // Without this, a crash between inserts leaves an orphaned receipt row with
-    // leaf_count > stored leaves, producing an unverifiable Merkle root.
-    conn.execute_batch("BEGIN").context("begin transaction")?;
+    root_hex: &'a str,
+    signing_key_id: &'a str,
+    signing_key_host: &'a str,
+    signing_key_generated_at: &'a str,
+    signature_hex: &'a str,
+    leaves: &'a [Leaf],
+}
 
-    conn.execute(
+fn write_session_to_db(conn: &Connection, p: &SessionWriteParams<'_>) -> anyhow::Result<()> {
+    // RAII transaction: any early return (?) automatically rolls back, leaving
+    // the connection in a clean state for future sessions.
+    let tx = conn.unchecked_transaction().context("begin transaction")?;
+
+    tx.execute(
         "INSERT OR REPLACE INTO session_receipts
          (id, started_at, closed_at, leaf_count, merkle_root, signing_key_id,
           signing_key_host, signing_key_generated_at, signature, injection_risk_score)
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,NULL)",
         rusqlite::params![
-            session_id,
-            started_at,
-            closed_at,
-            leaf_count as i64,
-            root_hex,
-            signing_key_id,
-            signing_key_host,
-            signing_key_generated_at,
-            signature_hex,
+            p.session_id,
+            p.started_at,
+            p.closed_at,
+            p.leaf_count as i64,
+            p.root_hex,
+            p.signing_key_id,
+            p.signing_key_host,
+            p.signing_key_generated_at,
+            p.signature_hex,
         ],
     )
     .context("insert session_receipt")?;
 
-    for (i, leaf) in leaves.iter().enumerate() {
+    for (i, leaf) in p.leaves.iter().enumerate() {
         // OR IGNORE: if close_session is called twice (expiry + shutdown race),
         // the UNIQUE(session_id, leaf_index) constraint prevents duplicate rows.
-        conn.execute(
+        tx.execute(
             "INSERT OR IGNORE INTO session_leaves
              (session_id, leaf_index, leaf_hash, req_hash, resp_hash, created_at)
              VALUES (?1,?2,?3,?4,?5,?6)",
             rusqlite::params![
-                session_id,
+                p.session_id,
                 i as i64,
                 hex::encode(leaf.leaf_hash),
                 hex::encode(leaf.req_hash),
@@ -211,7 +235,7 @@ fn write_session_to_db(
         .context("insert session_leaf")?;
     }
 
-    conn.execute_batch("COMMIT").context("commit transaction")?;
+    tx.commit().context("commit transaction")?;
     Ok(())
 }
 
@@ -260,19 +284,19 @@ async fn close_session(state: &Arc<ReceiptState>) {
         // still usable — SQLite's in-process state is consistent because rusqlite
         // wraps every statement in its own error boundary.
         let conn = db.lock().unwrap_or_else(|p| p.into_inner());
-        if let Err(e) = write_session_to_db(
-            &conn,
-            &session_id,
-            &started_at_str,
-            &closed_at_str,
+        let params = SessionWriteParams {
+            session_id: &session_id,
+            started_at: &started_at_str,
+            closed_at: &closed_at_str,
             leaf_count,
-            &root_hex,
-            &signing_key_id,
-            &signing_key_host,
-            &signing_key_generated_at,
-            &sig_hex,
-            &leaves,
-        ) {
+            root_hex: &root_hex,
+            signing_key_id: &signing_key_id,
+            signing_key_host: &signing_key_host,
+            signing_key_generated_at: &signing_key_generated_at,
+            signature_hex: &sig_hex,
+            leaves: &leaves,
+        };
+        if let Err(e) = write_session_to_db(&conn, &params) {
             eprintln!("[receipt] DB write failed: {}", e);
         } else {
             eprintln!(
@@ -390,9 +414,7 @@ async fn handle_messages(
                     }
                     Some(Err(e)) => {
                         // Forward the error so the client sees a broken stream.
-                        let _ = tx
-                            .send(Err(std::io::Error::new(std::io::ErrorKind::Other, e)))
-                            .await;
+                        let _ = tx.send(Err(std::io::Error::other(e))).await;
                         return;
                     }
                     None => break, // stream ended cleanly
@@ -639,13 +661,17 @@ pub async fn run_receipt_proxy(config: AppConfig) -> anyhow::Result<()> {
     };
 
     let state_shutdown = Arc::clone(&state);
+    // close_session is called AFTER serve().await returns (i.e., after all
+    // in-flight connections have drained), not inside the shutdown hook.
+    // If close_session runs inside the hook, handle_messages may still be
+    // streaming a response and appending a leaf — that leaf would land in a
+    // new in-memory session that never gets flushed.
     axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            shutdown.await;
-            close_session(&state_shutdown).await;
-        })
+        .with_graceful_shutdown(shutdown)
         .await
         .context("axum serve")?;
+
+    close_session(&state_shutdown).await;
 
     Ok(())
 }

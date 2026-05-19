@@ -46,7 +46,7 @@ The receipt is sealed with a digital signature. If anyone modifies the receipt a
 | `closed_at` | When the session was sealed (after 30 minutes of inactivity or 4-hour cap) |
 | `leaf_count` | Number of API calls recorded |
 | `merkle_root` | SHA-256 Merkle tree root over all call hashes. Any modification invalidates this value. |
-| `signature` | Ed25519 digital signature over the Merkle root. Verify with `signing_key_id`. |
+| `signature` | Ed25519 digital signature over `merkle_root (32 bytes) \|\| session_id (UTF-8) \|\| leaf_count (u64 LE)`. Verify with `signing_key_id`. |
 | `signing_key_id` | Fingerprint (SHA-256) of the public key that signed this receipt |
 | `signing_key_host` | Hostname of the machine that generated the signing key |
 | `signing_key_generated_at` | When the signing key was first created |
@@ -54,6 +54,7 @@ The receipt is sealed with a digital signature. If anyone modifies the receipt a
 | `receipt_label` | Version label. "Audit Receipt v0 — Merkle hash" means this is hash-only (no ZK proof). |
 
 Each `leaf` in the receipt represents one API call:
+
 | Field | What it means |
 |---|---|
 | `leaf_hash` | SHA-256(0x00 \|\| req_hash \|\| resp_hash) — the RFC6962 leaf commitment |
@@ -68,21 +69,28 @@ Each `leaf` in the receipt represents one API call:
 Prerequisites: `openssl` command-line tool (pre-installed on macOS and most Linux).
 
 1. Extract the public key from the running ZemtiK proxy:
-   ```
+   ```bash
    curl http://localhost:4000/public-key
    ```
    This returns the Ed25519 public key in hex.
 
-2. Convert to PEM format:
+2. Convert to PEM format (for use with openssl):
+   ```bash
+   echo "302a300506032b6570032100$(curl -s http://localhost:4000/public-key | jq -r .ed25519_pub_hex)" | xxd -r -p | openssl pkey -pubin -inform DER
    ```
-   echo "302a300506032b657003210$(curl -s http://localhost:4000/public-key | jq -r .ed25519_pub_hex)" | xxd -r -p | openssl pkey -pubin -inform DER
-   ```
+   The 12-byte DER prefix `302a300506032b6570032100` identifies this as an Ed25519 SubjectPublicKeyInfo structure.
 
 3. Verify the signature:
-   The `signature` field in the receipt is `Ed25519Sign(signing_key, merkle_root_bytes)`.
-   Compare the `signing_key_id` in the receipt with `SHA-256(public_key_bytes)` from the running proxy.
+   The `signature` field in the receipt is `Ed25519Sign(signing_key, payload)` where the canonical payload is:
+   ```
+   merkle_root (32 bytes) || session_id (UTF-8 bytes) || leaf_count (8 bytes, little-endian u64)
+   ```
+   To verify, construct the payload from the receipt fields in that order, then verify the `signature` against it using the public key identified by `signing_key_id`.
 
-For a simplified verification path, use: `zemtik verify --receipt <path_to_receipt.json>` (v1 roadmap).
+   To confirm the key identity: `signing_key_id` in the receipt is `SHA-256(raw_verifying_key_bytes)`.
+   Compare it against `SHA-256` of the 32-byte raw key (not the DER-wrapped form).
+
+   **Recommended:** use `zemtik verify --receipt <path_to_receipt.json>` (v1 roadmap — automates the above).
 
 ---
 
