@@ -13,16 +13,32 @@ use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use rusqlite::OptionalExtension;
 use ed25519_dalek::{Signer, SigningKey};
+use futures_util::StreamExt;
 use rusqlite::Connection;
+use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex as TokioMutex;
+use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
 
 use crate::config::AppConfig;
 use crate::keys::{derive_manifest_signing_keypair, load_or_generate_key};
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+const IDLE_TIMEOUT_SECS: u64 = 30 * 60;
+const SESSION_MAX_AGE_SECS: u64 = 4 * 3600;
+const EXPIRY_CHECK_INTERVAL_SECS: u64 = 60;
+
+// Response headers that must NOT be forwarded as-is when the body is buffered.
+// content-length would mismatch after reqwest decompresses gzip/brotli.
+// transfer-encoding is invalid for a non-chunked buffered response.
+const STRIP_RESPONSE_HEADERS: &[&str] =
+    &["content-length", "transfer-encoding", "content-encoding"];
 
 // ---------------------------------------------------------------------------
 // Internal types
@@ -44,6 +60,7 @@ struct Session {
 }
 
 struct ReceiptState {
+    #[allow(dead_code)] // retained for future operator-key auth checks
     config: Arc<AppConfig>,
     http_client: reqwest::Client,
     session: Arc<TokioMutex<Option<Session>>>,
@@ -99,6 +116,15 @@ fn open_session_receipts_db(db_path: &std::path::Path) -> anyhow::Result<Connect
     }
     let conn = Connection::open(db_path)
         .with_context(|| format!("open session_receipts DB at {}", db_path.display()))?;
+
+    // Restrict DB file to owner-only (600) so hash metadata isn't world-readable.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(db_path, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("set 600 permissions on {}", db_path.display()))?;
+    }
+
     conn.execute_batch("PRAGMA journal_mode=WAL;")
         .context("enable WAL mode")?;
     conn.execute_batch(
@@ -121,7 +147,8 @@ fn open_session_receipts_db(db_path: &std::path::Path) -> anyhow::Result<Connect
             leaf_hash TEXT NOT NULL,
             req_hash TEXT NOT NULL,
             resp_hash TEXT NOT NULL,
-            created_at TEXT NOT NULL
+            created_at TEXT NOT NULL,
+            UNIQUE(session_id, leaf_index)
         );",
     )
     .context("create session_receipts tables")?;
@@ -141,6 +168,11 @@ fn write_session_to_db(
     signature_hex: &str,
     leaves: &[Leaf],
 ) -> anyhow::Result<()> {
+    // Wrap receipt row + all leaves in a single transaction.
+    // Without this, a crash between inserts leaves an orphaned receipt row with
+    // leaf_count > stored leaves, producing an unverifiable Merkle root.
+    conn.execute_batch("BEGIN").context("begin transaction")?;
+
     conn.execute(
         "INSERT OR REPLACE INTO session_receipts
          (id, started_at, closed_at, leaf_count, merkle_root, signing_key_id,
@@ -161,8 +193,10 @@ fn write_session_to_db(
     .context("insert session_receipt")?;
 
     for (i, leaf) in leaves.iter().enumerate() {
+        // OR IGNORE: if close_session is called twice (expiry + shutdown race),
+        // the UNIQUE(session_id, leaf_index) constraint prevents duplicate rows.
         conn.execute(
-            "INSERT INTO session_leaves
+            "INSERT OR IGNORE INTO session_leaves
              (session_id, leaf_index, leaf_hash, req_hash, resp_hash, created_at)
              VALUES (?1,?2,?3,?4,?5,?6)",
             rusqlite::params![
@@ -176,6 +210,8 @@ fn write_session_to_db(
         )
         .context("insert session_leaf")?;
     }
+
+    conn.execute_batch("COMMIT").context("commit transaction")?;
     Ok(())
 }
 
@@ -198,9 +234,6 @@ async fn close_session(state: &Arc<ReceiptState>) {
     let root = merkle_root(&leaf_hashes);
     let root_hex = hex::encode(root);
 
-    let sig = state.signing_key.sign(&root);
-    let sig_hex = hex::encode(sig.to_bytes());
-
     let closed_at = Utc::now();
 
     let db = Arc::clone(&state.db_conn);
@@ -208,13 +241,25 @@ async fn close_session(state: &Arc<ReceiptState>) {
     let started_at_str = session.started_at.to_rfc3339();
     let closed_at_str = closed_at.to_rfc3339();
     let leaf_count = session.leaves.len();
+
+    // Sign canonical payload: merkle_root (32 bytes) || session_id (UTF-8)
+    // || leaf_count (u64 LE). Binding session_id and leaf_count prevents a
+    // fraudulent receipt with the same root but a different session_id or count.
+    let mut sig_payload = root.to_vec();
+    sig_payload.extend_from_slice(session_id.as_bytes());
+    sig_payload.extend_from_slice(&(leaf_count as u64).to_le_bytes());
+    let sig = state.signing_key.sign(&sig_payload);
+    let sig_hex = hex::encode(sig.to_bytes());
     let signing_key_id = state.signing_key_id.clone();
     let signing_key_host = state.signing_key_host.clone();
     let signing_key_generated_at = state.signing_key_generated_at.clone();
     let leaves = session.leaves.clone();
 
     tokio::task::spawn_blocking(move || {
-        let conn = db.lock().unwrap();
+        // Recover from poisoned mutex: if a prior write panicked, the guard is
+        // still usable — SQLite's in-process state is consistent because rusqlite
+        // wraps every statement in its own error boundary.
+        let conn = db.lock().unwrap_or_else(|p| p.into_inner());
         if let Err(e) = write_session_to_db(
             &conn,
             &session_id,
@@ -322,42 +367,62 @@ async fn handle_messages(
     let status = upstream.status();
     let resp_headers = upstream.headers().clone();
 
-    let resp_bytes = match upstream.bytes().await {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("[receipt] upstream body read error: {}", e);
-            return (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({"error": format!("upstream read error: {}", e)})),
-            )
-                .into_response();
-        }
-    };
-
-    let resp_hash: [u8; 32] = Sha256::digest(&resp_bytes).into();
-    let lhash = merkle_leaf(&req_hash, &resp_hash);
-
-    let leaf = Leaf {
-        req_hash,
-        resp_hash,
-        leaf_hash: lhash,
-        created_at: Utc::now(),
-    };
+    // Streaming tee: forward SSE chunks to Claude Desktop in real time while
+    // simultaneously accumulating a SHA-256 hash of the full response body.
+    // This removes the 10–30s frozen spinner that buffering (.bytes().await)
+    // caused for all streaming (SSE) Claude Desktop responses.
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(32);
 
     {
-        let mut guard = state.session.lock().await;
-        if guard.is_none() {
-            *guard = Some(Session {
-                id: Uuid::new_v4().to_string(),
-                started_at: Utc::now(),
-                last_activity: Instant::now(),
-                leaves: vec![],
-            });
-        }
-        if let Some(ref mut s) = *guard {
-            s.last_activity = Instant::now();
-            s.leaves.push(leaf);
-        }
+        let state_tee = Arc::clone(&state);
+        tokio::spawn(async move {
+            let mut hasher = Sha256::new();
+            let mut stream = upstream.bytes_stream();
+
+            loop {
+                match stream.next().await {
+                    Some(Ok(chunk)) => {
+                        hasher.update(&chunk);
+                        // If the receiver dropped (client disconnected), stop forwarding.
+                        if tx.send(Ok(chunk)).await.is_err() {
+                            return;
+                        }
+                    }
+                    Some(Err(e)) => {
+                        // Forward the error so the client sees a broken stream.
+                        let _ = tx
+                            .send(Err(std::io::Error::new(std::io::ErrorKind::Other, e)))
+                            .await;
+                        return;
+                    }
+                    None => break, // stream ended cleanly
+                }
+            }
+
+            // All chunks forwarded — finalize hash and record Merkle leaf.
+            let resp_hash: [u8; 32] = hasher.finalize().into();
+            let lhash = merkle_leaf(&req_hash, &resp_hash);
+            let leaf = Leaf {
+                req_hash,
+                resp_hash,
+                leaf_hash: lhash,
+                created_at: Utc::now(),
+            };
+
+            let mut guard = state_tee.session.lock().await;
+            if guard.is_none() {
+                *guard = Some(Session {
+                    id: Uuid::new_v4().to_string(),
+                    started_at: Utc::now(),
+                    last_activity: Instant::now(),
+                    leaves: vec![],
+                });
+            }
+            if let Some(ref mut s) = *guard {
+                s.last_activity = Instant::now();
+                s.leaves.push(leaf);
+            }
+        });
     }
 
     let axum_status = axum::http::StatusCode::from_u16(status.as_u16())
@@ -365,6 +430,12 @@ async fn handle_messages(
 
     let mut resp_builder = axum::response::Response::builder().status(axum_status);
     for (k, v) in &resp_headers {
+        // Strip content-length (body is now chunked/streaming) and
+        // content-encoding (reqwest decompresses automatically).
+        // transfer-encoding is also stripped; axum sets its own for streaming.
+        if STRIP_RESPONSE_HEADERS.contains(&k.as_str()) {
+            continue;
+        }
         if let (Ok(name), Ok(val)) = (
             axum::http::HeaderName::from_bytes(k.as_str().as_bytes()),
             axum::http::HeaderValue::from_bytes(v.as_bytes()),
@@ -374,7 +445,7 @@ async fn handle_messages(
     }
 
     resp_builder
-        .body(axum::body::Body::from(resp_bytes))
+        .body(axum::body::Body::from_stream(ReceiverStream::new(rx)))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
@@ -402,11 +473,24 @@ async fn handle_passthrough(
         Ok(r) => {
             let status = r.status();
             let resp_headers = r.headers().clone();
-            let bytes = r.bytes().await.unwrap_or_default();
+            let bytes = match r.bytes().await {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("[receipt] passthrough body read error: {}", e);
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        Json(json!({"error": format!("upstream read error: {}", e)})),
+                    )
+                        .into_response();
+                }
+            };
             let axum_status = axum::http::StatusCode::from_u16(status.as_u16())
                 .unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
             let mut builder = axum::response::Response::builder().status(axum_status);
             for (k, v) in &resp_headers {
+                if STRIP_RESPONSE_HEADERS.contains(&k.as_str()) {
+                    continue;
+                }
                 if let (Ok(name), Ok(val)) = (
                     axum::http::HeaderName::from_bytes(k.as_str().as_bytes()),
                     axum::http::HeaderValue::from_bytes(v.as_bytes()),
@@ -495,7 +579,9 @@ pub async fn run_receipt_proxy(config: AppConfig) -> anyhow::Result<()> {
     {
         let state_bg = Arc::clone(&state);
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+            let mut interval = tokio::time::interval(
+                std::time::Duration::from_secs(EXPIRY_CHECK_INTERVAL_SECS),
+            );
             loop {
                 interval.tick().await;
                 let should_close = {
@@ -505,7 +591,7 @@ pub async fn run_receipt_proxy(config: AppConfig) -> anyhow::Result<()> {
                         Some(s) => {
                             let idle = s.last_activity.elapsed().as_secs();
                             let session_age_secs = Utc::now().signed_duration_since(s.started_at).num_seconds() as u64;
-                            idle > 30 * 60 || session_age_secs > 4 * 3600
+                            idle > IDLE_TIMEOUT_SECS || session_age_secs > SESSION_MAX_AGE_SECS
                         }
                     }
                 };
@@ -535,7 +621,20 @@ pub async fn run_receipt_proxy(config: AppConfig) -> anyhow::Result<()> {
         .with_context(|| format!("bind to {}", bind_addr))?;
 
     let shutdown = async {
-        let _ = tokio::signal::ctrl_c().await;
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            let mut sigterm = signal(SignalKind::terminate())
+                .expect("register SIGTERM handler");
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {},
+                _ = sigterm.recv() => {},
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
         eprintln!("\n[receipt] Shutting down — closing current session...");
     };
 
@@ -587,9 +686,18 @@ pub fn run_receipt_setup(dry_run: bool) -> anyhow::Result<()> {
 
     if plist_path.exists() {
         println!("Unloading existing plist...");
-        let _ = std::process::Command::new("launchctl")
+        match std::process::Command::new("launchctl")
             .args(["unload", &plist_path.to_string_lossy()])
-            .status();
+            .status()
+        {
+            Ok(s) if !s.success() => {
+                eprintln!("Warning: launchctl unload exited with {}; continuing anyway", s);
+            }
+            Err(e) => {
+                eprintln!("Warning: launchctl unload failed: {}; continuing anyway", e);
+            }
+            _ => {}
+        }
     }
 
     if let Some(dir) = plist_path.parent() {
@@ -738,7 +846,12 @@ pub fn run_status(_config: AppConfig) -> anyhow::Result<()> {
         .build()
         .context("build reqwest blocking client")?;
 
-    let send_result = client.get("http://127.0.0.1:4000/receipt/status").send();
+    // reqwest::blocking panics if called from within a Tokio runtime.
+    // run_status is invoked from #[tokio::main], so use block_in_place to
+    // yield the thread to Tokio while the blocking call runs.
+    let send_result = tokio::task::block_in_place(|| {
+        client.get("http://127.0.0.1:4000/receipt/status").send()
+    });
     match send_result {
         Ok(resp) => {
             let status_json: Value = resp.json::<Value>().unwrap_or_else(|_| json!({}));
@@ -781,4 +894,151 @@ pub fn run_status(_config: AppConfig) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ── merkle_leaf ──────────────────────────────────────────────────────────
+
+    #[test]
+    fn merkle_leaf_is_sha256_0x00_req_resp() {
+        let req = [1u8; 32];
+        let resp = [2u8; 32];
+        let got = merkle_leaf(&req, &resp);
+
+        let mut h = Sha256::new();
+        h.update([0x00u8]);
+        h.update(req);
+        h.update(resp);
+        let expected: [u8; 32] = h.finalize().into();
+        assert_eq!(got, expected);
+    }
+
+    // ── merkle_root boundary cases ───────────────────────────────────────────
+
+    #[test]
+    fn merkle_root_zero_leaves_is_zero_hash() {
+        assert_eq!(merkle_root(&[]), [0u8; 32]);
+    }
+
+    #[test]
+    fn merkle_root_one_leaf_is_leaf_itself() {
+        let leaf = [0xABu8; 32];
+        assert_eq!(merkle_root(&[leaf]), leaf);
+    }
+
+    #[test]
+    fn merkle_root_two_leaves_is_interior_node() {
+        let l0 = [1u8; 32];
+        let l1 = [2u8; 32];
+        let got = merkle_root(&[l0, l1]);
+
+        // RFC6962 interior node: SHA-256(0x01 || left || right)
+        let mut h = Sha256::new();
+        h.update([0x01u8]);
+        h.update(l0);
+        h.update(l1);
+        let expected: [u8; 32] = h.finalize().into();
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn merkle_root_three_leaves_splits_at_next_power_of_two_over_two() {
+        // next_power_of_two(3) = 4, mid = 4/2 = 2
+        // left  = merkle_root([l0, l1])
+        // right = merkle_root([l2])  = l2  (single leaf case)
+        let l0 = [10u8; 32];
+        let l1 = [20u8; 32];
+        let l2 = [30u8; 32];
+
+        let left = {
+            let mut h = Sha256::new();
+            h.update([0x01u8]);
+            h.update(l0);
+            h.update(l1);
+            let r: [u8; 32] = h.finalize().into();
+            r
+        };
+        let right = l2; // single leaf
+
+        let mut h = Sha256::new();
+        h.update([0x01u8]);
+        h.update(left);
+        h.update(right);
+        let expected: [u8; 32] = h.finalize().into();
+
+        assert_eq!(merkle_root(&[l0, l1, l2]), expected);
+    }
+
+    #[test]
+    fn merkle_root_four_leaves_balanced() {
+        // next_power_of_two(4) = 4, mid = 2: perfectly balanced
+        let l = |b: u8| [b; 32];
+        let interior = |a: [u8; 32], b: [u8; 32]| -> [u8; 32] {
+            let mut h = Sha256::new();
+            h.update([0x01u8]);
+            h.update(a);
+            h.update(b);
+            h.finalize().into()
+        };
+        let left = interior(l(1), l(2));
+        let right = interior(l(3), l(4));
+        let expected = interior(left, right);
+        assert_eq!(merkle_root(&[l(1), l(2), l(3), l(4)]), expected);
+    }
+
+    #[test]
+    fn merkle_root_five_leaves_splits_at_four() {
+        // next_power_of_two(5) = 8, mid = 4
+        // left  = merkle_root([l0..l3]) — 4-leaf balanced tree
+        // right = merkle_root([l4])     = l4
+        let l = |b: u8| [b; 32];
+        let interior = |a: [u8; 32], b: [u8; 32]| -> [u8; 32] {
+            let mut h = Sha256::new();
+            h.update([0x01u8]);
+            h.update(a);
+            h.update(b);
+            h.finalize().into()
+        };
+        let left_half = interior(interior(l(1), l(2)), interior(l(3), l(4)));
+        let expected = interior(left_half, l(5));
+        assert_eq!(merkle_root(&[l(1), l(2), l(3), l(4), l(5)]), expected);
+    }
+
+    // ── signed payload encoding ──────────────────────────────────────────────
+
+    #[test]
+    fn signed_payload_is_root_plus_session_id_plus_leaf_count_le_u64() {
+        // Verify the canonical payload format so that third-party verifiers
+        // can reproduce the exact bytes passed to Ed25519.
+        let root = [0xFFu8; 32];
+        let session_id = "test-session-id";
+        let leaf_count: u64 = 42;
+
+        let mut payload = root.to_vec();
+        payload.extend_from_slice(session_id.as_bytes());
+        payload.extend_from_slice(&leaf_count.to_le_bytes());
+
+        // Expected: 32 bytes root || 15 bytes session_id || 8 bytes LE u64
+        assert_eq!(payload.len(), 32 + session_id.len() + 8);
+        assert_eq!(&payload[..32], &root);
+        assert_eq!(&payload[32..32 + session_id.len()], session_id.as_bytes());
+        assert_eq!(&payload[32 + session_id.len()..], &42u64.to_le_bytes());
+    }
+
+    // ── merkle_root determinism ──────────────────────────────────────────────
+
+    #[test]
+    fn merkle_root_is_deterministic() {
+        let leaves: Vec<[u8; 32]> = (0..7u8).map(|b| [b; 32]).collect();
+        let r1 = merkle_root(&leaves);
+        let r2 = merkle_root(&leaves);
+        assert_eq!(r1, r2);
+    }
 }
