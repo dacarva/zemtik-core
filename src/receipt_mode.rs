@@ -86,7 +86,8 @@ fn merkle_leaf(req_hash: &[u8; 32], resp_hash: &[u8; 32]) -> [u8; 32] {
 
 fn merkle_root(leaves: &[[u8; 32]]) -> [u8; 32] {
     if leaves.is_empty() {
-        return [0u8; 32];
+        // RFC6962 §2.1: empty-tree hash = SHA-256(b"")
+        return Sha256::digest(b"").into();
     }
     if leaves.len() == 1 {
         return leaves[0];
@@ -949,8 +950,11 @@ mod tests {
     // ── merkle_root boundary cases ───────────────────────────────────────────
 
     #[test]
-    fn merkle_root_zero_leaves_is_zero_hash() {
-        assert_eq!(merkle_root(&[]), [0u8; 32]);
+    fn merkle_root_zero_leaves_is_rfc6962_empty_hash() {
+        // RFC6962 §2.1: empty-tree hash = SHA-256(b"")
+        // e3b0c442...b855 (not 32 zero bytes)
+        let expected: [u8; 32] = Sha256::digest(b"").into();
+        assert_eq!(merkle_root(&[]), expected);
     }
 
     #[test]
