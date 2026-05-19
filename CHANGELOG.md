@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased] — Receipt Mode (feat/merkle-receipt)
+## [0.20.0] - 2026-05-19
 
 ### Added
 
