@@ -14,6 +14,24 @@ See [Two Lanes](#two-lanes-fastlane-vs-zk-slowlane), [PII-Safe Document Processi
 
 ---
 
+## Two kinds of receipts
+
+Zemtik uses the word "receipt" for two unrelated features. If you hit a 501 on `/receipt/latest` or wondered why `/receipts` returns HTML instead of JSON, this is why.
+
+|   | ZK compliance receipt | Merkle session receipt |
+|---|---|---|
+| **Mode** | `ZEMTIK_MODE=standard` (default) | `ZEMTIK_MODE=receipt` |
+| **HTTP route** | `GET /receipts` (HTML list), `GET /verify/{id}` | `GET /receipt/latest`, `GET /receipt/status` |
+| **Port (docker compose)** | `:4000` | `:4002` |
+| **Data store** | `receipts.db` | `session_receipts.db` |
+| **What it proves** | A single data query was answered without exfiltrating private rows (ZK proof bundle — FastLane signature or SlowLane Noir proof) | A stream of LLM API calls was tamper-evidently recorded (RFC6962 Merkle hash tree + Ed25519 signature) |
+| **Built when** | Each prompt routed through the ZK pipeline | Each API call passes through the receipt-mode tee handler |
+| **Consumer example** | Evidence-pack auditor, compliance officer | PDF + QR exporter, DPO receipt viewer |
+
+The two modes are mutually exclusive in one process — `docker compose up` runs both side-by-side so you can use either feature without choosing.
+
+---
+
 ## Quick Start (Docker)
 
 No Rust toolchain or ZK tools required.

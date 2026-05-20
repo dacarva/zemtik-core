@@ -14,6 +14,29 @@ The receipt is sealed with a digital signature. If anyone modifies the receipt a
 
 ---
 
+## Running via docker-compose
+
+`docker compose up` starts both the standard proxy (`:4000`) and the receipt proxy (`:4002`) side-by-side. Point your Anthropic/OpenAI-compatible client at `:4002` for session receipts; point your ZK-pipeline client at `:4000` for structured data queries.
+
+```bash
+docker compose up -d --build
+
+# Receipt proxy health check
+curl -s http://localhost:4002/health
+
+# Poll the latest closed receipt (404 until the first session expires)
+curl -i http://localhost:4002/receipt/latest
+# HTTP/1.1 404 Not Found
+# {"error":"no closed session receipt found"}
+
+# Live session status (active session — counts update in real time)
+curl -s http://localhost:4002/receipt/status
+```
+
+Sessions close automatically after 30 minutes of inactivity (`IDLE_TIMEOUT_SECS=1800`). To see a 200 from `/receipt/latest` in local testing, run `cargo run -- proxy` in receipt mode (not docker), send a few test API calls through `:4000`, then wait for the idle timeout or restart the process.
+
+---
+
 ## Cursor & Windsurf Developer Setup
 
 ZemtiK receipt mode intercepts both Anthropic (`/v1/messages`) and OpenAI (`/v1/chat/completions`) requests, so it works out-of-the-box with any AI coding assistant.

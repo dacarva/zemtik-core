@@ -204,4 +204,38 @@ ZEMTIK_ANONYMIZER_ENABLED=true?
 
 ---
 
+---
+
+## Receipts: two distinct concepts
+
+The word "receipt" refers to two unrelated features in zemtik. They share no code, no database file, and no HTTP routes.
+
+|   | ZK compliance receipt | Merkle session receipt |
+|---|---|---|
+| **Mode** | `ZEMTIK_MODE=standard` (default) | `ZEMTIK_MODE=receipt` |
+| **Routes** | `GET /receipts`, `GET /verify/{id}` | `GET /receipt/latest`, `GET /receipt/status` |
+| **Port (docker compose)** | `:4000` | `:4002` |
+| **SQLite file** | `receipts.db` | `session_receipts.db` |
+| **Unit of work** | One data query (intent → aggregate → ZK proof or FastLane signature) | One LLM API call (request + response hashed as a Merkle leaf) |
+| **What it certifies** | The answer to a structured data query was computed without exfiltrating raw rows | A stream of LLM calls during a session was recorded without modification |
+| **Signed with** | BabyJubJub EdDSA (FastLane) or embedded in Noir UltraHonk proof (SlowLane) | Ed25519 (session-level, covers the Merkle root) |
+
+```
+Standard proxy mode (:4000)           Receipt mode (:4002)
+─────────────────────────────────      ─────────────────────────────────
+POST /v1/chat/completions              POST /v1/messages
+  → ZK pipeline / FastLane              → tee_and_record (Anthropic leaf)
+  → BabyJubJub / Noir proof           POST /v1/chat/completions
+  → receipts.db                         → tee_and_record (OpenAI leaf)
+GET /receipts   → HTML list                    ↓
+GET /verify/{id} → proof bundle        Merkle tree per session
+                                       session_receipts.db
+                                      GET /receipt/latest  → JSON receipt
+                                      GET /receipt/status  → live counts
+```
+
+If you need both features simultaneously — ZK compliance receipts for data queries AND Merkle session receipts for LLM call logging — run `docker compose up` which starts both services in parallel.
+
+---
+
 *For entity type details, regex pattern coverage, and detection accuracy notes, see [docs/ANONYMIZER.md](./ANONYMIZER.md). For compliance implications of pseudonymization, see [docs/COMPLIANCE_LATAM.md](./COMPLIANCE_LATAM.md). For Evidence Pack cryptographic details, see [docs/EVIDENCE_PACK_AUDITOR_GUIDE.md](./EVIDENCE_PACK_AUDITOR_GUIDE.md).*
