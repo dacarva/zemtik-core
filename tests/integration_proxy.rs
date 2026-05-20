@@ -2421,3 +2421,34 @@ async fn receipt_error_response_still_recorded() {
     assert_eq!(status["openai_leaves"].as_i64(), Some(1));
 }
 
+/// GET /receipt/latest with no closed sessions → 404 with error field.
+#[tokio::test]
+async fn receipt_latest_empty_returns_404() {
+    let router = zemtik::receipt_mode::build_receipt_router(
+        "http://127.0.0.1:1".to_owned(),
+        "http://127.0.0.1:1".to_owned(),
+    )
+    .await
+    .expect("build_receipt_router failed");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port");
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.ok();
+    });
+
+    let resp = reqwest::Client::new()
+        .get(format!("http://{}/receipt/latest", addr))
+        .send()
+        .await
+        .expect("GET /receipt/latest failed");
+
+    assert_eq!(resp.status().as_u16(), 404, "empty DB must yield 404");
+    let body: Value = resp.json().await.expect("response must be JSON");
+    assert!(
+        body.get("error").is_some(),
+        "404 response must include 'error' field: {body}"
+    );
+}
