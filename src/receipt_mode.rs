@@ -987,7 +987,7 @@ pub async fn run_receipt_proxy(config: AppConfig) -> anyhow::Result<()> {
 
     let app = receipt_router(Arc::clone(&state));
 
-    let bind_addr = format!("127.0.0.1:{}", config.proxy_port);
+    let bind_addr = config.bind_addr.clone();
     eprintln!("[receipt] ZemtiK receipt proxy listening on http://{}", bind_addr);
     eprintln!("[receipt] Anthropic upstream: {}", anthropic_base_url);
     eprintln!("[receipt] OpenAI upstream: {}", openai_base_url);
