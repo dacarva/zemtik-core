@@ -439,6 +439,74 @@ async fn handle_receipt_status(State(state): State<Arc<ReceiptState>>) -> impl I
     }
 }
 
+async fn handle_receipt_latest(
+    State(state): State<Arc<ReceiptState>>,
+) -> impl IntoResponse {
+    let db_conn = Arc::clone(&state.db_conn);
+    let task_result = tokio::task::spawn_blocking(move || {
+        let conn = match db_conn.lock() {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("[receipt/latest] db_conn lock poisoned: {e}");
+                return Err(None);
+            }
+        };
+        conn.query_row(
+            "SELECT merkle_root, leaf_count, id, started_at, closed_at \
+             FROM session_receipts \
+             ORDER BY closed_at DESC \
+             LIMIT 1",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            },
+        )
+        .map_err(Some)
+    })
+    .await;
+
+    match task_result {
+        Ok(Ok((merkle_root, leaf_count, session_id, started_at, closed_at))) => (
+            StatusCode::OK,
+            Json(json!({
+                "merkle_root": merkle_root,
+                "leaf_count": leaf_count,
+                "session_id": session_id,
+                "started_at": started_at,
+                "closed_at": closed_at,
+            })),
+        )
+            .into_response(),
+        Ok(Err(Some(rusqlite::Error::QueryReturnedNoRows))) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "no closed session receipt found"})),
+        )
+            .into_response(),
+        Ok(Err(Some(e))) => {
+            eprintln!("[receipt/latest] DB query failed: {e}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": "internal server error"})),
+            )
+                .into_response()
+        }
+        Ok(Err(None)) | Err(_) => {
+            eprintln!("[receipt/latest] lock poisoned or task panicked");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": "internal server error"})),
+            )
+                .into_response()
+        }
+    }
+}
+
 async fn handle_public_key(State(state): State<Arc<ReceiptState>>) -> impl IntoResponse {
     let vk = state.signing_key.verifying_key();
     Json(json!({
@@ -784,6 +852,7 @@ fn receipt_router(state: Arc<ReceiptState>) -> Router {
         .route("/v1/chat/completions", post(handle_chat_completions))
         .route("/health", get(handle_health))
         .route("/receipt/status", get(handle_receipt_status))
+        .route("/receipt/latest", get(handle_receipt_latest))
         .route("/public-key", get(handle_public_key))
         .fallback(any(handle_passthrough))
         .with_state(state)

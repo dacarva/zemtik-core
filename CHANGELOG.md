@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.22.0] - 2026-05-20
+
+### Added
+
+- **`GET /receipt/latest`**: returns the most recently closed Merkle session receipt from SQLite as JSON (`merkle_root`, `leaf_count`, `session_id`, `started_at`, `closed_at`). Returns 404 when no closed session exists. Useful for polling after a session expires or for downstream systems that need the latest signed receipt without querying SQLite directly.
+- **3 unit tests** (`tests/test_receipt_latest.rs`): in-memory SQLite coverage for SQL behavior — `QueryReturnedNoRows` on empty DB, correct `ORDER BY closed_at DESC` ordering across multiple rows, and single-row retrieval.
+- **1 integration test** (`receipt_latest_empty_returns_404`): HTTP-level 404 verification via the full Axum router.
+
 ## [0.21.0] - 2026-05-20
 
 ### Added
