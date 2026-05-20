@@ -1,5 +1,15 @@
-//! Receipt mode — HTTP proxy that intercepts Claude Desktop's Anthropic API calls,
-//! hashes them, and generates RFC6962 Merkle session receipts sealed with Ed25519.
+//! Receipt mode — HTTP proxy that intercepts LLM API calls from any client
+//! (Anthropic /v1/messages, OpenAI /v1/chat/completions), hashes them, and
+//! generates RFC6962 Merkle session receipts sealed with Ed25519.
+//!
+//! ```text
+//! Claude Desktop ──► POST /v1/messages ──► tee_and_record(Anthropic) ──► api.anthropic.com
+//!                                                   │
+//! Cursor / Windsurf ─► POST /v1/chat/completions ──► tee_and_record(OpenAi) ─► api.openai.com
+//!                                                   │
+//!                                             Merkle leaf (shared tree)
+//!                                             └── Session receipt (Ed25519-signed)
+//! ```
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -40,9 +50,46 @@ const EXPIRY_CHECK_INTERVAL_SECS: u64 = 60;
 const STRIP_RESPONSE_HEADERS: &[&str] =
     &["content-length", "transfer-encoding", "content-encoding"];
 
+// Hop-by-hop headers that must never be forwarded to an upstream.
+// Forwarding `host` causes upstream 400 (Host: localhost:4000 → api.openai.com).
+const HOP_BY_HOP: &[&str] = &[
+    "host",
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+];
+
+// Paths that belong to the OpenAI upstream. Everything else → Anthropic upstream.
+const OPENAI_PATHS: &[&str] = &[
+    "/v1/chat",
+    "/v1/models",
+    "/v1/embeddings",
+    "/v1/completions",
+];
+
 // ---------------------------------------------------------------------------
 // Internal types
 // ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+enum ProviderKind {
+    Anthropic,
+    OpenAi,
+}
+
+impl ProviderKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Anthropic => "anthropic",
+            Self::OpenAi => "openai",
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 struct Leaf {
@@ -50,6 +97,7 @@ struct Leaf {
     resp_hash: [u8; 32],
     leaf_hash: [u8; 32],
     created_at: DateTime<Utc>,
+    provider: ProviderKind,
 }
 
 struct Session {
@@ -69,6 +117,7 @@ struct ReceiptState {
     signing_key_host: String,
     signing_key_generated_at: String,
     anthropic_base_url: String,
+    openai_base_url: String,
     db_conn: Arc<StdMutex<Connection>>,
 }
 
@@ -176,6 +225,18 @@ fn open_session_receipts_db(db_path: &std::path::Path) -> anyhow::Result<Connect
         );",
     )
     .context("create session_receipts tables")?;
+
+    // DB migration v0.21.0: add `provider` column if absent.
+    // Ignore "duplicate column name" so two processes starting simultaneously
+    // don't race: whichever loses the ALTER TABLE sees this error and continues.
+    match conn.execute_batch(
+        "ALTER TABLE session_leaves ADD COLUMN provider TEXT NOT NULL DEFAULT 'anthropic';",
+    ) {
+        Ok(_) => {}
+        Err(e) if e.to_string().contains("duplicate column name") => {}
+        Err(e) => return Err(e).context("add provider column to session_leaves")?,
+    }
+
     Ok(conn)
 }
 
@@ -222,8 +283,8 @@ fn write_session_to_db(conn: &Connection, p: &SessionWriteParams<'_>) -> anyhow:
         // the UNIQUE(session_id, leaf_index) constraint prevents duplicate rows.
         tx.execute(
             "INSERT OR IGNORE INTO session_leaves
-             (session_id, leaf_index, leaf_hash, req_hash, resp_hash, created_at)
-             VALUES (?1,?2,?3,?4,?5,?6)",
+             (session_id, leaf_index, leaf_hash, req_hash, resp_hash, created_at, provider)
+             VALUES (?1,?2,?3,?4,?5,?6,?7)",
             rusqlite::params![
                 p.session_id,
                 i as i64,
@@ -231,6 +292,7 @@ fn write_session_to_db(conn: &Connection, p: &SessionWriteParams<'_>) -> anyhow:
                 hex::encode(leaf.req_hash),
                 hex::encode(leaf.resp_hash),
                 leaf.created_at.to_rfc3339(),
+                leaf.provider.as_str(),
             ],
         )
         .context("insert session_leaf")?;
@@ -266,19 +328,41 @@ async fn close_session(state: &Arc<ReceiptState>) {
     let started_at_str = session.started_at.to_rfc3339();
     let closed_at_str = closed_at.to_rfc3339();
     let leaf_count = session.leaves.len();
+    let leaves = session.leaves.clone();
 
-    // Sign canonical payload: merkle_root (32 bytes) || session_id (UTF-8)
-    // || leaf_count (u64 LE). Binding session_id and leaf_count prevents a
-    // fraudulent receipt with the same root but a different session_id or count.
+    // Canonical signature payload (Amendment A):
+    // merkle_root (32 bytes)
+    // || session_id (UTF-8)
+    // || leaf_count (u64 LE)
+    // || "anthropic:" (9 bytes)
+    // || anthropic_count (u64 LE)
+    // || "openai:" (7 bytes)
+    // || openai_count (u64 LE)
+    //
+    // Binding session_id, leaf_count, and per-provider counts prevents a
+    // fraudulent receipt with the same root but different session metadata.
+    let anthropic_count = leaves
+        .iter()
+        .filter(|l| matches!(l.provider, ProviderKind::Anthropic))
+        .count();
+    let openai_count = leaves
+        .iter()
+        .filter(|l| matches!(l.provider, ProviderKind::OpenAi))
+        .count();
+
     let mut sig_payload = root.to_vec();
     sig_payload.extend_from_slice(session_id.as_bytes());
     sig_payload.extend_from_slice(&(leaf_count as u64).to_le_bytes());
+    sig_payload.extend_from_slice(b"anthropic:");
+    sig_payload.extend_from_slice(&(anthropic_count as u64).to_le_bytes());
+    sig_payload.extend_from_slice(b"openai:");
+    sig_payload.extend_from_slice(&(openai_count as u64).to_le_bytes());
+
     let sig = state.signing_key.sign(&sig_payload);
     let sig_hex = hex::encode(sig.to_bytes());
     let signing_key_id = state.signing_key_id.clone();
     let signing_key_host = state.signing_key_host.clone();
     let signing_key_generated_at = state.signing_key_generated_at.clone();
-    let leaves = session.leaves.clone();
 
     tokio::task::spawn_blocking(move || {
         // Recover from poisoned mutex: if a prior write panicked, the guard is
@@ -301,9 +385,11 @@ async fn close_session(state: &Arc<ReceiptState>) {
             eprintln!("[receipt] DB write failed: {}", e);
         } else {
             eprintln!(
-                "[receipt] Session {} closed: {} leaves, root={}...",
+                "[receipt] Session {} closed: {} leaves (anthropic={} openai={}), root={}...",
                 &session_id[..8],
                 leaf_count,
+                anthropic_count,
+                openai_count,
                 &root_hex[..16]
             );
         }
@@ -326,14 +412,30 @@ async fn handle_receipt_status(State(state): State<Arc<ReceiptState>>) -> impl I
         None => Json(json!({
             "session": null,
             "leaves": 0,
+            "anthropic_leaves": 0,
+            "openai_leaves": 0,
             "status": "no_session"
         })),
-        Some(s) => Json(json!({
-            "session_id": s.id,
-            "started_at": s.started_at.to_rfc3339(),
-            "leaves": s.leaves.len(),
-            "status": "active"
-        })),
+        Some(s) => {
+            let anthropic_leaves = s
+                .leaves
+                .iter()
+                .filter(|l| matches!(l.provider, ProviderKind::Anthropic))
+                .count();
+            let openai_leaves = s
+                .leaves
+                .iter()
+                .filter(|l| matches!(l.provider, ProviderKind::OpenAi))
+                .count();
+            Json(json!({
+                "session_id": s.id,
+                "started_at": s.started_at.to_rfc3339(),
+                "leaves": s.leaves.len(),
+                "anthropic_leaves": anthropic_leaves,
+                "openai_leaves": openai_leaves,
+                "status": "active"
+            }))
+        }
     }
 }
 
@@ -347,7 +449,7 @@ async fn handle_public_key(State(state): State<Arc<ReceiptState>>) -> impl IntoR
     }))
 }
 
-fn filter_headers(headers: &HeaderMap) -> reqwest::header::HeaderMap {
+fn filter_anthropic_headers(headers: &HeaderMap) -> reqwest::header::HeaderMap {
     let mut out = reqwest::header::HeaderMap::new();
     let allowed = ["x-api-key", "anthropic-version", "anthropic-beta", "content-type"];
     for name in &allowed {
@@ -362,59 +464,84 @@ fn filter_headers(headers: &HeaderMap) -> reqwest::header::HeaderMap {
     out
 }
 
-async fn handle_messages(
-    State(state): State<Arc<ReceiptState>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    let req_hash: [u8; 32] = Sha256::digest(&body).into();
-
-    let upstream_result = state
-        .http_client
-        .post(format!("{}/v1/messages", state.anthropic_base_url))
-        .headers(filter_headers(&headers))
-        .body(body.to_vec())
-        .send()
-        .await;
-
-    let upstream = match upstream_result {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("[receipt] upstream error: {}", e);
-            return (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({"error": format!("upstream error: {}", e)})),
-            )
-                .into_response();
+fn filter_openai_headers(headers: &HeaderMap) -> reqwest::header::HeaderMap {
+    let mut out = reqwest::header::HeaderMap::new();
+    let allowed = ["authorization", "content-type", "openai-organization"];
+    for name in &allowed {
+        if let Some(val) = headers.get(*name) {
+            if let Ok(v) = reqwest::header::HeaderValue::from_bytes(val.as_bytes()) {
+                if let Ok(n) = reqwest::header::HeaderName::from_bytes(name.as_bytes()) {
+                    out.insert(n, v);
+                }
+            }
         }
-    };
+    }
+    out
+}
 
+/// Copy all headers except RFC 2616 hop-by-hop ones.
+/// Used by handle_passthrough so that OPTIONS preflights and other non-data
+/// requests reach the correct upstream without forwarding `Host: localhost:4000`.
+fn forward_all_headers(headers: &HeaderMap) -> reqwest::header::HeaderMap {
+    let mut out = reqwest::header::HeaderMap::new();
+    for (k, v) in headers.iter() {
+        if HOP_BY_HOP.contains(&k.as_str()) {
+            continue;
+        }
+        if let (Ok(name), Ok(val)) = (
+            reqwest::header::HeaderName::from_bytes(k.as_str().as_bytes()),
+            reqwest::header::HeaderValue::from_bytes(v.as_bytes()),
+        ) {
+            out.append(name, val);
+        }
+    }
+    out
+}
+
+/// Stream `upstream` to the client while hashing the body and recording a Merkle leaf.
+///
+/// Called by both `handle_messages` and `handle_chat_completions`. The session
+/// is created on the first call if it doesn't exist yet. All upstream status
+/// codes (including 4xx/5xx) produce a leaf — chain-of-custody invariant.
+async fn tee_and_record(
+    state: Arc<ReceiptState>,
+    req_hash: [u8; 32],
+    upstream: reqwest::Response,
+    provider: ProviderKind,
+) -> Response {
     let status = upstream.status();
     let resp_headers = upstream.headers().clone();
 
-    // Streaming tee: forward SSE chunks to Claude Desktop in real time while
-    // simultaneously accumulating a SHA-256 hash of the full response body.
-    // This removes the 10–30s frozen spinner that buffering (.bytes().await)
-    // caused for all streaming (SSE) Claude Desktop responses.
+    // Streaming tee: forward SSE/JSON chunks in real time while simultaneously
+    // accumulating a SHA-256 hash of the full response body.
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(32);
 
     {
         let state_tee = Arc::clone(&state);
+        let mut stream = upstream.bytes_stream();
         tokio::spawn(async move {
             let mut hasher = Sha256::new();
-            let mut stream = upstream.bytes_stream();
 
             loop {
                 match stream.next().await {
                     Some(Ok(chunk)) => {
                         hasher.update(&chunk);
-                        // If the receiver dropped (client disconnected), stop forwarding.
                         if tx.send(Ok(chunk)).await.is_err() {
-                            return;
+                            // Client disconnected — drain remaining chunks so the hash
+                            // covers the full response body, then fall through to record
+                            // the leaf. Dropping the leaf here would silently create an
+                            // incomplete Merkle receipt (adversarial finding #1).
+                            while let Some(Ok(remaining)) = stream.next().await {
+                                hasher.update(&remaining);
+                            }
+                            break;
                         }
                     }
                     Some(Err(e)) => {
-                        // Forward the error so the client sees a broken stream.
+                        // Upstream connection error mid-stream: response body is
+                        // incomplete so hashing it would be non-deterministic. Return
+                        // without recording a leaf — the 502 path in handle_* never
+                        // reaches tee_and_record, so this branch is a network tear.
                         let _ = tx.send(Err(std::io::Error::other(e))).await;
                         return;
                     }
@@ -430,6 +557,7 @@ async fn handle_messages(
                 resp_hash,
                 leaf_hash: lhash,
                 created_at: Utc::now(),
+                provider,
             };
 
             let mut guard = state_tee.session.lock().await;
@@ -453,9 +581,6 @@ async fn handle_messages(
 
     let mut resp_builder = axum::response::Response::builder().status(axum_status);
     for (k, v) in &resp_headers {
-        // Strip content-length (body is now chunked/streaming) and
-        // content-encoding (reqwest decompresses automatically).
-        // transfer-encoding is also stripped; axum sets its own for streaming.
         if STRIP_RESPONSE_HEADERS.contains(&k.as_str()) {
             continue;
         }
@@ -472,6 +597,66 @@ async fn handle_messages(
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
+async fn handle_messages(
+    State(state): State<Arc<ReceiptState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let req_hash: [u8; 32] = Sha256::digest(&body).into();
+
+    let upstream_result = state
+        .http_client
+        .post(format!("{}/v1/messages", state.anthropic_base_url))
+        .headers(filter_anthropic_headers(&headers))
+        .body(body.to_vec())
+        .send()
+        .await;
+
+    let upstream = match upstream_result {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("[receipt] upstream error (anthropic): {}", e);
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error": format!("upstream error: {}", e)})),
+            )
+                .into_response();
+        }
+    };
+
+    tee_and_record(state, req_hash, upstream, ProviderKind::Anthropic).await
+}
+
+async fn handle_chat_completions(
+    State(state): State<Arc<ReceiptState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let req_hash: [u8; 32] = Sha256::digest(&body).into();
+
+    let upstream_result = state
+        .http_client
+        .post(format!("{}/v1/chat/completions", state.openai_base_url))
+        .headers(filter_openai_headers(&headers))
+        .body(body.to_vec())
+        .send()
+        .await;
+
+    let upstream = match upstream_result {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("[receipt] upstream error (openai): {}", e);
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error": format!("upstream error: {}", e)})),
+            )
+                .into_response();
+        }
+    };
+
+    tee_and_record(state, req_hash, upstream, ProviderKind::OpenAi).await
+}
+
 async fn handle_passthrough(
     State(state): State<Arc<ReceiptState>>,
     axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
@@ -479,15 +664,28 @@ async fn handle_passthrough(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let url = format!("{}{}", state.anthropic_base_url, uri.path_and_query().map(|pq| pq.as_str()).unwrap_or(""));
+    let path = uri.path();
+    let is_openai_path = OPENAI_PATHS.iter().any(|p| path.starts_with(p));
+    let base_url = if is_openai_path {
+        &state.openai_base_url
+    } else {
+        &state.anthropic_base_url
+    };
+
+    let url = format!(
+        "{}{}",
+        base_url,
+        uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("")
+    );
 
     let req = state
         .http_client
         .request(
-            reqwest::Method::from_bytes(method.as_str().as_bytes()).unwrap_or(reqwest::Method::GET),
+            reqwest::Method::from_bytes(method.as_str().as_bytes())
+                .unwrap_or(reqwest::Method::GET),
             &url,
         )
-        .headers(filter_headers(&headers))
+        .headers(forward_all_headers(&headers))
         .body(body.to_vec())
         .send()
         .await;
@@ -537,17 +735,21 @@ async fn handle_passthrough(
 // Key loading helper
 // ---------------------------------------------------------------------------
 
-fn load_receipt_signing_key(config: &AppConfig) -> anyhow::Result<(SigningKey, String, String, String)> {
+fn load_receipt_signing_key(
+    config: &AppConfig,
+) -> anyhow::Result<(SigningKey, String, String, String)> {
     let bank_key = load_or_generate_key(&config.keys_dir)
         .context("load or generate bank signing key")?;
 
     // bank_key.key.to_vec() gives the 32-byte seed (same as proxy/mod.rs pattern)
     let seed_vec: Vec<u8> = bank_key.key.to_vec();
-    let seed: [u8; 32] = seed_vec.as_slice().try_into()
+    let seed: [u8; 32] = seed_vec
+        .as_slice()
+        .try_into()
         .context("bank_sk must be exactly 32 bytes")?;
 
-    let (signing_key, verifying_key) = derive_manifest_signing_keypair(&seed)
-        .context("derive manifest signing keypair")?;
+    let (signing_key, verifying_key) =
+        derive_manifest_signing_keypair(&seed).context("derive manifest signing keypair")?;
 
     let key_id = hex::encode(Sha256::digest(verifying_key.as_bytes()));
 
@@ -569,6 +771,88 @@ fn load_receipt_signing_key(config: &AppConfig) -> anyhow::Result<(SigningKey, S
 }
 
 // ---------------------------------------------------------------------------
+// Router builder (public for integration tests)
+// ---------------------------------------------------------------------------
+
+/// Build the receipt-mode Axum router from an already-constructed `ReceiptState`.
+/// Private — only called by `build_receipt_router` and `run_receipt_proxy` within
+/// this module. Keeping it module-private avoids the `private_interfaces` warning
+/// (Rust requires parameter types to be at least as visible as the function itself).
+fn receipt_router(state: Arc<ReceiptState>) -> Router {
+    Router::new()
+        .route("/v1/messages", post(handle_messages))
+        .route("/v1/chat/completions", post(handle_chat_completions))
+        .route("/health", get(handle_health))
+        .route("/receipt/status", get(handle_receipt_status))
+        .route("/public-key", get(handle_public_key))
+        .fallback(any(handle_passthrough))
+        .with_state(state)
+}
+
+/// Build a receipt-mode Router for integration tests.
+///
+/// Uses an in-memory SQLite database and a freshly generated Ed25519 signing key.
+/// `anthropic_base_url` and `openai_base_url` should point to mock HTTP servers.
+/// `ReceiptState` is private, so this function is the only integration-test entry
+/// point into the receipt proxy without going through the full CLI path.
+pub async fn build_receipt_router(
+    anthropic_base_url: String,
+    openai_base_url: String,
+) -> anyhow::Result<Router> {
+    use ed25519_dalek::SigningKey as Ed25519SigningKey;
+    use rand::RngCore;
+
+    let mut seed = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut seed);
+    let signing_key = Ed25519SigningKey::from_bytes(&seed);
+    let verifying_key = signing_key.verifying_key();
+    let signing_key_id = hex::encode(Sha256::digest(verifying_key.as_bytes()));
+
+    let conn = Connection::open_in_memory().context("open in-memory receipt DB")?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS session_receipts (
+             id TEXT PRIMARY KEY,
+             started_at TEXT NOT NULL,
+             closed_at TEXT NOT NULL,
+             leaf_count INTEGER NOT NULL,
+             merkle_root TEXT NOT NULL,
+             signing_key_id TEXT NOT NULL,
+             signing_key_host TEXT NOT NULL,
+             signing_key_generated_at TEXT NOT NULL,
+             signature TEXT NOT NULL,
+             injection_risk_score REAL
+         );
+         CREATE TABLE IF NOT EXISTS session_leaves (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             session_id TEXT NOT NULL,
+             leaf_index INTEGER NOT NULL,
+             leaf_hash TEXT NOT NULL,
+             req_hash TEXT NOT NULL,
+             resp_hash TEXT NOT NULL,
+             created_at TEXT NOT NULL,
+             provider TEXT NOT NULL DEFAULT 'anthropic',
+             UNIQUE(session_id, leaf_index)
+         );",
+    )
+    .context("create receipt tables")?;
+
+    let state = Arc::new(ReceiptState {
+        config: Arc::new(AppConfig::default()),
+        http_client: reqwest::Client::new(),
+        session: Arc::new(TokioMutex::new(None)),
+        signing_key,
+        signing_key_id,
+        signing_key_host: "test-host".to_owned(),
+        signing_key_generated_at: Utc::now().to_rfc3339(),
+        anthropic_base_url,
+        openai_base_url,
+        db_conn: Arc::new(StdMutex::new(conn)),
+    });
+
+    Ok(receipt_router(state))
+}
+
+// ---------------------------------------------------------------------------
 // Public entry points
 // ---------------------------------------------------------------------------
 
@@ -579,6 +863,9 @@ pub async fn run_receipt_proxy(config: AppConfig) -> anyhow::Result<()> {
 
     let anthropic_base_url = std::env::var("ANTHROPIC_BASE_URL")
         .unwrap_or_else(|_| "https://api.anthropic.com".to_owned());
+
+    let openai_base_url = std::env::var("OPENAI_BASE_URL")
+        .unwrap_or_else(|_| "https://api.openai.com".to_owned());
 
     let db_conn = open_session_receipts_db(&config.session_receipts_db_path)
         .context("open session_receipts DB")?;
@@ -595,6 +882,7 @@ pub async fn run_receipt_proxy(config: AppConfig) -> anyhow::Result<()> {
         signing_key_host: host.clone(),
         signing_key_generated_at: generated_at.clone(),
         anthropic_base_url: anthropic_base_url.clone(),
+        openai_base_url: openai_base_url.clone(),
         db_conn,
     });
 
@@ -602,9 +890,9 @@ pub async fn run_receipt_proxy(config: AppConfig) -> anyhow::Result<()> {
     {
         let state_bg = Arc::clone(&state);
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(
-                std::time::Duration::from_secs(EXPIRY_CHECK_INTERVAL_SECS),
-            );
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(
+                EXPIRY_CHECK_INTERVAL_SECS,
+            ));
             loop {
                 interval.tick().await;
                 let should_close = {
@@ -613,7 +901,9 @@ pub async fn run_receipt_proxy(config: AppConfig) -> anyhow::Result<()> {
                         None => false,
                         Some(s) => {
                             let idle = s.last_activity.elapsed().as_secs();
-                            let session_age_secs = Utc::now().signed_duration_since(s.started_at).num_seconds() as u64;
+                            let session_age_secs = Utc::now()
+                                .signed_duration_since(s.started_at)
+                                .num_seconds() as u64;
                             idle > IDLE_TIMEOUT_SECS || session_age_secs > SESSION_MAX_AGE_SECS
                         }
                     }
@@ -626,17 +916,12 @@ pub async fn run_receipt_proxy(config: AppConfig) -> anyhow::Result<()> {
         });
     }
 
-    let app = Router::new()
-        .route("/v1/messages", post(handle_messages))
-        .route("/health", get(handle_health))
-        .route("/receipt/status", get(handle_receipt_status))
-        .route("/public-key", get(handle_public_key))
-        .fallback(any(handle_passthrough))
-        .with_state(Arc::clone(&state));
+    let app = receipt_router(Arc::clone(&state));
 
     let bind_addr = format!("127.0.0.1:{}", config.proxy_port);
     eprintln!("[receipt] ZemtiK receipt proxy listening on http://{}", bind_addr);
-    eprintln!("[receipt] Upstream: {}", anthropic_base_url);
+    eprintln!("[receipt] Anthropic upstream: {}", anthropic_base_url);
+    eprintln!("[receipt] OpenAI upstream: {}", openai_base_url);
     eprintln!("[receipt] Signing key: {}...", &key_id[..16]);
 
     let listener = tokio::net::TcpListener::bind(&bind_addr)
@@ -647,8 +932,8 @@ pub async fn run_receipt_proxy(config: AppConfig) -> anyhow::Result<()> {
         #[cfg(unix)]
         {
             use tokio::signal::unix::{signal, SignalKind};
-            let mut sigterm = signal(SignalKind::terminate())
-                .expect("register SIGTERM handler");
+            let mut sigterm =
+                signal(SignalKind::terminate()).expect("register SIGTERM handler");
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => {},
                 _ = sigterm.recv() => {},
@@ -664,9 +949,6 @@ pub async fn run_receipt_proxy(config: AppConfig) -> anyhow::Result<()> {
     let state_shutdown = Arc::clone(&state);
     // close_session is called AFTER serve().await returns (i.e., after all
     // in-flight connections have drained), not inside the shutdown hook.
-    // If close_session runs inside the hook, handle_messages may still be
-    // streaming a response and appending a leaf — that leaf would land in a
-    // new in-memory session that never gets flushed.
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown)
         .await
@@ -758,8 +1040,8 @@ pub fn run_receipt_show(config: AppConfig, session_spec: &str) -> anyhow::Result
         .context("open session_receipts DB")?;
 
     type SessionRow = (String, String, String, i64, String, String, String, String, String);
-    let result: Option<SessionRow> =
-        conn.query_row(
+    let result: Option<SessionRow> = conn
+        .query_row(
             "SELECT id, started_at, closed_at, leaf_count, merkle_root,
                     signing_key_id, signing_key_host, signing_key_generated_at, signature
              FROM session_receipts ORDER BY closed_at DESC LIMIT 1",
@@ -800,19 +1082,25 @@ pub fn run_receipt_show(config: AppConfig, session_spec: &str) -> anyhow::Result
     println!("║  Session:    {} -> {}  ║", &started_at[..10], &closed_at[..10]);
     println!("║  Requests:   {} API calls recorded                ║", leaf_count);
     println!("║  Content:    Not stored (hash-only, NO_PLAINTEXT)    ║");
-    println!("║  Signed by:  Key {}... (generated on {}  ║", key_id_short, &key_host[..key_host.len().min(16)]);
+    println!(
+        "║  Signed by:  Key {}... (generated on {}  ║",
+        key_id_short,
+        &key_host[..key_host.len().min(16)]
+    );
     println!("║              at {})                       ║", &key_gen_at[..19]);
     println!("║  Trust model: Honest operator + key custody          ║");
     println!("║              (see docs/RECEIPT_QUICKSTART.md)        ║");
     println!("╚══════════════════════════════════════════════════════╝");
     println!();
-    println!("injection_risk_score: null (not evaluated in v0 — see docs/RECEIPT_QUICKSTART.md)");
+    println!(
+        "injection_risk_score: null (not evaluated in v0 — see docs/RECEIPT_QUICKSTART.md)"
+    );
     println!("Verify: https://github.com/dacarva/zemtik-core/blob/main/docs/RECEIPT_QUICKSTART.md#verify");
     println!();
 
-    // Fetch leaves
+    // Fetch leaves (Amendment B: include provider field)
     let mut stmt = conn.prepare(
-        "SELECT leaf_index, leaf_hash, req_hash, resp_hash, created_at
+        "SELECT leaf_index, leaf_hash, req_hash, resp_hash, created_at, provider
          FROM session_leaves WHERE session_id = ?1 ORDER BY leaf_index",
     )?;
     let leaves: Vec<Value> = stmt
@@ -823,16 +1111,18 @@ pub fn run_receipt_show(config: AppConfig, session_spec: &str) -> anyhow::Result
                 row.get::<_, String>(2)?,
                 row.get::<_, String>(3)?,
                 row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
             ))
         })?
         .filter_map(|r| r.ok())
-        .map(|(idx, lhash, rh, resph, ca)| {
+        .map(|(idx, lhash, rh, resph, ca, provider)| {
             json!({
                 "leaf_index": idx,
                 "leaf_hash": lhash,
                 "req_hash": rh,
                 "resp_hash": resph,
                 "created_at": ca,
+                "provider": provider,
             })
         })
         .collect();
@@ -883,28 +1173,48 @@ pub fn run_status(_config: AppConfig) -> anyhow::Result<()> {
         Ok(resp) => {
             let status_json: Value = resp.json::<Value>().unwrap_or_else(|_| json!({}));
             println!("Proxy: running");
-            let leaves: i64 = status_json.get("leaves").and_then(|v: &Value| v.as_i64()).unwrap_or(0);
-            let session_status: &str = status_json.get("status").and_then(|v: &Value| v.as_str()).unwrap_or("unknown");
+            let leaves: i64 = status_json
+                .get("leaves")
+                .and_then(|v: &Value| v.as_i64())
+                .unwrap_or(0);
+            let anthropic_leaves: i64 = status_json
+                .get("anthropic_leaves")
+                .and_then(|v: &Value| v.as_i64())
+                .unwrap_or(0);
+            let openai_leaves: i64 = status_json
+                .get("openai_leaves")
+                .and_then(|v: &Value| v.as_i64())
+                .unwrap_or(0);
+            let session_status: &str = status_json
+                .get("status")
+                .and_then(|v: &Value| v.as_str())
+                .unwrap_or("unknown");
 
             println!("┌──────────────────────────────────┐");
             println!("│  Receipt Proxy Status            │");
             println!("├──────────────────────────────────┤");
-            println!("│  Status:   {:<22} │", session_status);
+            println!("│  Status:    {:<21} │", session_status);
             if let Some(sid) = status_json.get("session_id").and_then(|v: &Value| v.as_str()) {
-                let display = &sid[..sid.len().min(22)];
-                println!("│  Session:  {:<22} │", display);
+                let display = &sid[..sid.len().min(21)];
+                println!("│  Session:   {:<21} │", display);
             }
-            if let Some(started) = status_json.get("started_at").and_then(|v: &Value| v.as_str()) {
-                let display = &started[..started.len().min(22)];
-                println!("│  Started:  {:<22} │", display);
+            if let Some(started) = status_json
+                .get("started_at")
+                .and_then(|v: &Value| v.as_str())
+            {
+                let display = &started[..started.len().min(21)];
+                println!("│  Started:   {:<21} │", display);
             }
-            println!("│  Leaves:   {:<22} │", leaves);
+            println!("│  Leaves:    {:<21} │", leaves);
+            println!("│  Anthropic: {:<21} │", anthropic_leaves);
+            println!("│  OpenAI:    {:<21} │", openai_leaves);
             println!("└──────────────────────────────────┘");
 
             if leaves == 0 && session_status != "no_session" {
                 println!();
-                println!("Hint: No API calls recorded yet. Ensure ANTHROPIC_BASE_URL=http://localhost:4000");
-                println!("      is set in Claude Desktop's environment (run: zemtik receipt setup).");
+                println!("Hint: No API calls recorded yet.");
+                println!("  Claude Desktop: run `zemtik receipt setup`");
+                println!("  Cursor/Windsurf: Settings → Features → OpenAI → Override base URL → http://localhost:4000");
             }
         }
         Err(ref e) if e.is_connect() => {
@@ -913,8 +1223,9 @@ pub fn run_status(_config: AppConfig) -> anyhow::Result<()> {
             println!("Start the proxy with:");
             println!("  ZEMTIK_MODE=receipt zemtik proxy");
             println!();
-            println!("Then configure Claude Desktop:");
-            println!("  zemtik receipt setup");
+            println!("Then configure your client:");
+            println!("  Claude Desktop:   zemtik receipt setup");
+            println!("  Cursor/Windsurf:  Settings → Features → OpenAI → Override base URL → http://localhost:4000");
         }
         Err(e) => {
             println!("Proxy: error — {}", e);
@@ -1044,22 +1355,34 @@ mod tests {
     // ── signed payload encoding ──────────────────────────────────────────────
 
     #[test]
-    fn signed_payload_is_root_plus_session_id_plus_leaf_count_le_u64() {
-        // Verify the canonical payload format so that third-party verifiers
-        // can reproduce the exact bytes passed to Ed25519.
+    fn signed_payload_includes_provider_counts() {
+        // Verify the canonical payload format (Amendment A) so that third-party
+        // verifiers can reproduce the exact bytes passed to Ed25519.
         let root = [0xFFu8; 32];
         let session_id = "test-session-id";
-        let leaf_count: u64 = 42;
+        let leaf_count: u64 = 3;
+        let anthropic_count: u64 = 1;
+        let openai_count: u64 = 2;
 
         let mut payload = root.to_vec();
         payload.extend_from_slice(session_id.as_bytes());
         payload.extend_from_slice(&leaf_count.to_le_bytes());
+        payload.extend_from_slice(b"anthropic:");
+        payload.extend_from_slice(&anthropic_count.to_le_bytes());
+        payload.extend_from_slice(b"openai:");
+        payload.extend_from_slice(&openai_count.to_le_bytes());
 
-        // Expected: 32 bytes root || 15 bytes session_id || 8 bytes LE u64
-        assert_eq!(payload.len(), 32 + session_id.len() + 8);
+        // 32 + len("test-session-id") + 8 + 10 + 8 + 7 + 8 = 32+15+8+10+8+7+8 = 88
+        let expected_len = 32 + session_id.len() + 8 + 10 + 8 + 7 + 8;
+        assert_eq!(payload.len(), expected_len);
         assert_eq!(&payload[..32], &root);
         assert_eq!(&payload[32..32 + session_id.len()], session_id.as_bytes());
-        assert_eq!(&payload[32 + session_id.len()..], &42u64.to_le_bytes());
+        let off = 32 + session_id.len();
+        assert_eq!(&payload[off..off + 8], &3u64.to_le_bytes());
+        assert_eq!(&payload[off + 8..off + 18], b"anthropic:");
+        assert_eq!(&payload[off + 18..off + 26], &1u64.to_le_bytes());
+        assert_eq!(&payload[off + 26..off + 33], b"openai:");
+        assert_eq!(&payload[off + 33..off + 41], &2u64.to_le_bytes());
     }
 
     // ── merkle_root determinism ──────────────────────────────────────────────
@@ -1070,5 +1393,30 @@ mod tests {
         let r1 = merkle_root(&leaves);
         let r2 = merkle_root(&leaves);
         assert_eq!(r1, r2);
+    }
+
+    // ── ProviderKind ─────────────────────────────────────────────────────────
+
+    #[test]
+    fn provider_kind_as_str() {
+        assert_eq!(ProviderKind::Anthropic.as_str(), "anthropic");
+        assert_eq!(ProviderKind::OpenAi.as_str(), "openai");
+    }
+
+    // ── forward_all_headers strips hop-by-hop ────────────────────────────────
+
+    #[test]
+    fn forward_all_headers_strips_hop_by_hop() {
+        let mut axum_headers = HeaderMap::new();
+        axum_headers.insert("host", "localhost:4000".parse().unwrap());
+        axum_headers.insert("connection", "keep-alive".parse().unwrap());
+        axum_headers.insert("authorization", "Bearer sk-test".parse().unwrap());
+        axum_headers.insert("content-type", "application/json".parse().unwrap());
+
+        let out = forward_all_headers(&axum_headers);
+        assert!(!out.contains_key("host"), "host must be stripped");
+        assert!(!out.contains_key("connection"), "connection must be stripped");
+        assert!(out.contains_key("authorization"), "authorization must pass");
+        assert!(out.contains_key("content-type"), "content-type must pass");
     }
 }

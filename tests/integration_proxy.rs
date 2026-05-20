@@ -2144,3 +2144,280 @@ async fn startup_fails_gemini_plus_tunnel_mode() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// Receipt proxy integration tests (D-1 through D-5)
+// ---------------------------------------------------------------------------
+
+/// Poll /receipt/status until `leaves >= min_leaves` or timeout (500 ms).
+/// Returns the last status JSON. Avoids flaky fixed sleeps under CI load.
+async fn wait_for_leaves(addr: SocketAddr, client: &reqwest::Client, min_leaves: u64) -> serde_json::Value {
+    for _ in 0..50 {
+        let s: serde_json::Value = client
+            .get(format!("http://{}/receipt/status", addr))
+            .send()
+            .await
+            .expect("receipt/status request failed")
+            .json()
+            .await
+            .unwrap();
+        if s["leaves"].as_u64().unwrap_or(0) >= min_leaves {
+            return s;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for {} leaves at {}", min_leaves, addr);
+}
+
+/// D-1: POST /v1/chat/completions when upstream is unreachable → 502 Bad Gateway.
+#[tokio::test]
+async fn receipt_chat_completions_upstream_error() {
+    // Port 1 is a well-known unroutable port on all Unix systems (requires
+    // root to bind, so ECONNREFUSED on connect — never spuriously in use).
+    let router = zemtik::receipt_mode::build_receipt_router(
+        "http://127.0.0.1:1".to_owned(), // anthropic (unused by this test)
+        "http://127.0.0.1:1".to_owned(), // openai — always ECONNREFUSED
+    )
+    .await
+    .expect("build_receipt_router failed");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port");
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.ok();
+    });
+
+    let resp = reqwest::Client::new()
+        .post(format!("http://{}/v1/chat/completions", addr))
+        .json(&json!({"model": "gpt-5.4-nano", "messages": [{"role": "user", "content": "hi"}]}))
+        .send()
+        .await
+        .expect("send failed");
+
+    assert_eq!(resp.status().as_u16(), 502, "upstream connection error must yield 502");
+}
+
+/// D-2: Happy path — POST /v1/chat/completions records one leaf in session.
+#[tokio::test]
+async fn receipt_chat_completions_leaf_recorded() {
+    let mock_openai = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "chatcmpl-receipt-test",
+            "object": "chat.completion",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6}
+        })))
+        .mount(&mock_openai)
+        .await;
+
+    let router = zemtik::receipt_mode::build_receipt_router(
+        "http://127.0.0.1:19999".to_owned(),
+        mock_openai.uri(),
+    )
+    .await
+    .expect("build_receipt_router failed");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port");
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.ok();
+    });
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("http://{}/v1/chat/completions", addr))
+        .json(&json!({"model": "gpt-5.4-nano", "messages": [{"role": "user", "content": "hello"}]}))
+        .send()
+        .await
+        .expect("send failed");
+    assert_eq!(resp.status().as_u16(), 200);
+
+    let status = wait_for_leaves(addr, &client, 1).await;
+    assert_eq!(status["status"].as_str(), Some("active"));
+    assert_eq!(status["leaves"].as_i64(), Some(1), "one leaf expected");
+    assert_eq!(status["openai_leaves"].as_i64(), Some(1), "must be openai leaf");
+    assert_eq!(status["anthropic_leaves"].as_i64(), Some(0));
+}
+
+/// D-3: handle_passthrough strips hop-by-hop headers (Host in particular).
+///
+/// Sends an OPTIONS to /v1/models (an OpenAI path) with a Host header that
+/// would cause a 400 from api.openai.com if forwarded. The mock asserts the
+/// upstream never sees the `host` header.
+#[tokio::test]
+async fn receipt_passthrough_strips_hop_by_hop() {
+    let mock_openai = MockServer::start().await;
+    // /v1/models is a passthrough (GET, not captured by /v1/chat/completions route).
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"object":"list","data":[]})))
+        .mount(&mock_openai)
+        .await;
+
+    let router = zemtik::receipt_mode::build_receipt_router(
+        "http://127.0.0.1:19999".to_owned(),
+        mock_openai.uri(),
+    )
+    .await
+    .expect("build_receipt_router failed");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port");
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.ok();
+    });
+
+    // Capture the ephemeral address as the injected host value.
+    let injected_host = addr.to_string();
+
+    let resp = reqwest::Client::new()
+        .get(format!("http://{}/v1/models", addr))
+        .header("host", injected_host.clone())    // hop-by-hop — must be stripped
+        .header("authorization", "Bearer test-key")
+        .send()
+        .await
+        .expect("send failed");
+
+    assert_eq!(resp.status().as_u16(), 200, "passthrough must succeed");
+
+    // Verify the mock received exactly one request (proxy didn't swallow it).
+    let reqs = mock_openai.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 1, "upstream should have received exactly one request");
+    // The host header forwarded upstream must NOT be the client-supplied host.
+    let fwd_host = reqs[0].headers.get("host").map(|v| v.to_str().unwrap_or(""));
+    assert!(
+        fwd_host != Some(injected_host.as_str()),
+        "proxy must not forward the client-supplied Host header; got {:?}",
+        fwd_host
+    );
+}
+
+/// D-4: One Anthropic + one OpenAI request → shared session, per-provider counts correct.
+#[tokio::test]
+async fn receipt_both_providers_same_session() {
+    let mock_anthropic = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "msg-test",
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "text", "text": "pong"}],
+            "model": "claude-sonnet-4-6",
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 5, "output_tokens": 1}
+        })))
+        .mount(&mock_anthropic)
+        .await;
+
+    let mock_openai = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "chatcmpl-test",
+            "object": "chat.completion",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "pong"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6}
+        })))
+        .mount(&mock_openai)
+        .await;
+
+    let router = zemtik::receipt_mode::build_receipt_router(
+        mock_anthropic.uri(),
+        mock_openai.uri(),
+    )
+    .await
+    .expect("build_receipt_router failed");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port");
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.ok();
+    });
+
+    let client = reqwest::Client::new();
+
+    // Anthropic request
+    let r1 = client
+        .post(format!("http://{}/v1/messages", addr))
+        .header("x-api-key", "sk-anthropic-test")
+        .header("anthropic-version", "2023-06-01")
+        .header("content-type", "application/json")
+        .json(&json!({"model": "claude-sonnet-4-6", "max_tokens": 10, "messages": [{"role": "user", "content": "ping"}]}))
+        .send()
+        .await
+        .expect("anthropic request failed");
+    assert_eq!(r1.status().as_u16(), 200);
+
+    // OpenAI request
+    let r2 = client
+        .post(format!("http://{}/v1/chat/completions", addr))
+        .json(&json!({"model": "gpt-5.4-nano", "messages": [{"role": "user", "content": "ping"}]}))
+        .send()
+        .await
+        .expect("openai request failed");
+    assert_eq!(r2.status().as_u16(), 200);
+
+    let status = wait_for_leaves(addr, &client, 2).await;
+    assert_eq!(status["leaves"].as_i64(), Some(2), "2 total leaves");
+    assert_eq!(status["anthropic_leaves"].as_i64(), Some(1), "1 anthropic leaf");
+    assert_eq!(status["openai_leaves"].as_i64(), Some(1), "1 openai leaf");
+    assert_eq!(status["status"].as_str(), Some("active"));
+}
+
+/// D-5: A 4xx upstream response still records a leaf (chain-of-custody invariant).
+#[tokio::test]
+async fn receipt_error_response_still_recorded() {
+    let mock_openai = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "error": {"message": "invalid request", "type": "invalid_request_error"}
+        })))
+        .mount(&mock_openai)
+        .await;
+
+    let router = zemtik::receipt_mode::build_receipt_router(
+        "http://127.0.0.1:19999".to_owned(),
+        mock_openai.uri(),
+    )
+    .await
+    .expect("build_receipt_router failed");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port");
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.ok();
+    });
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("http://{}/v1/chat/completions", addr))
+        .json(&json!({"model": "gpt-5.4-nano", "messages": [{"role": "user", "content": "bad"}]}))
+        .send()
+        .await
+        .expect("send failed");
+
+    // Proxy returns the upstream status verbatim.
+    assert_eq!(resp.status().as_u16(), 400, "4xx must pass through");
+
+    let status = wait_for_leaves(addr, &client, 1).await;
+    assert_eq!(
+        status["leaves"].as_i64(),
+        Some(1),
+        "4xx response must still produce a Merkle leaf (chain-of-custody invariant)"
+    );
+    assert_eq!(status["openai_leaves"].as_i64(), Some(1));
+}
+

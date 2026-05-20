@@ -1,5 +1,16 @@
 # TODOS
 
+## P3 — Receipt proxy: request body size cap (added 2026-05-19, /plan-ceo-review)
+
+- **What:** Add an Axum body size limit to `handle_messages` and `handle_chat_completions`. Both handlers buffer the full request body as `Bytes` before SHA-256 hashing — no cap today.
+- **Why:** Very large payloads (multi-MB context windows, accidental file uploads) could OOM the proxy. LLM clients rarely exceed 1MB in practice, so risk is low now, but grows as context windows expand.
+- **Context:** Surfaced by outside voice during CEO review of feat/merkle-receipt-universal-provider. Pre-existing gap (handle_messages) now present on two handlers. Fix: `axum::extract::DefaultBodyLimit::max(4 * 1024 * 1024)` layer on the Axum router, returning 413 on overflow.
+- **Effort:** S (human: ~30 min / CC: ~5 min)
+- **Priority:** P3 — no user-visible risk at current scale; revisit when proxy sees >10 concurrent users
+- **Depends on:** Nothing
+
+---
+
 ## P2 — Live Gemini endpoint verification before shipping to legal customer (added 2026-05-04, /plan-ceo-review)
 
 - **What:** Run the 7 Success Criteria from the Gemini design doc against a real `ZEMTIK_GEMINI_API_KEY` before handing off to legal customer. CI tests mock the Gemini compat endpoint — they prove the code compiles and routes correctly but don't verify Google's actual contract (error shapes, model name behavior, Bearer auth acceptance).

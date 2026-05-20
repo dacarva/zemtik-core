@@ -236,6 +236,8 @@ Set `ZEMTIK_MODE=receipt` to enable the Merkle receipt proxy. Does not require `
 |----------|---------|--------|-------------|
 | `ZEMTIK_SESSION_RECEIPTS_DB_PATH` | `~/.zemtik/session_receipts.db` | file path | Path to the SQLite session receipts database (WAL mode). |
 | `ZEMTIK_SIGNING_KEY_PATH` | `~/.zemtik/keys/` | directory path | Directory containing the Ed25519 signing keypair (`ed25519_signing_key` + `ed25519_verifying_key`). Keypair is generated on first run if absent. |
+| `ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | URL | Upstream Anthropic API for `/v1/messages`. Override for testing or self-hosted Anthropic-compatible endpoints. |
+| `OPENAI_BASE_URL` | `https://api.openai.com` | URL | Upstream OpenAI API the receipt proxy forwards `/v1/chat/completions` requests to. This is the proxy's backend target — not a client setting. Client tools (Cursor, Windsurf) should point their "Base URL" at the proxy itself (`http://localhost:4000`). Override this variable when testing against a mock server or a self-hosted OpenAI-compatible endpoint. |
 
 CLI commands added by receipt mode:
 
@@ -251,7 +253,7 @@ HTTP endpoints exposed in receipt mode:
 | Endpoint | Description |
 |----------|-------------|
 | `GET /health` | Returns `{"status":"ok","mode":"receipt"}`. |
-| `GET /receipt/status` | Returns current session ID, leaf count, and start time. `{"session":null,"leaves":0,"status":"no_session"}` if idle. |
+| `GET /receipt/status` | Returns current session ID, total leaf count, per-provider counts (`anthropic_leaves`, `openai_leaves`), and start time. `{"session":null,"leaves":0,"anthropic_leaves":0,"openai_leaves":0,"status":"no_session"}` if idle. |
 | `GET /public-key` | Returns the Ed25519 public key in hex, key ID, host, and generation timestamp. |
 
 See [docs/RECEIPT_QUICKSTART.md](RECEIPT_QUICKSTART.md) for setup, verification, and Python inclusion proof examples.
