@@ -220,7 +220,7 @@ The word "receipt" refers to two unrelated features in zemtik. They share no cod
 | **What it certifies** | The answer to a structured data query was computed without exfiltrating raw rows | A stream of LLM calls during a session was recorded without modification |
 | **Signed with** | BabyJubJub EdDSA (FastLane) or embedded in Noir UltraHonk proof (SlowLane) | Ed25519 (session-level, covers the Merkle root) |
 
-```
+```text
 Standard proxy mode (:4000)           Receipt mode (:4002)
 ─────────────────────────────────      ─────────────────────────────────
 POST /v1/chat/completions              POST /v1/messages

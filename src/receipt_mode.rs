@@ -925,7 +925,7 @@ pub async fn build_receipt_router(
 // Public entry points
 // ---------------------------------------------------------------------------
 
-/// Start the receipt proxy on :4000.
+/// Start the receipt proxy on the configured bind address (`config.bind_addr`).
 pub async fn run_receipt_proxy(config: AppConfig) -> anyhow::Result<()> {
     let (signing_key, key_id, host, generated_at) = load_receipt_signing_key(&config)
         .context("hard-fail: cannot load signing key for receipt mode")?;
