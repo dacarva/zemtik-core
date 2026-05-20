@@ -2447,8 +2447,9 @@ async fn receipt_latest_empty_returns_404() {
 
     assert_eq!(resp.status().as_u16(), 404, "empty DB must yield 404");
     let body: Value = resp.json().await.expect("response must be JSON");
-    assert!(
-        body.get("error").is_some(),
-        "404 response must include 'error' field: {body}"
+    assert_eq!(
+        body.get("error").and_then(|v| v.as_str()),
+        Some("no closed session receipt found"),
+        "404 body must contain exact error message: {body}"
     );
 }
