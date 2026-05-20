@@ -2274,9 +2274,12 @@ async fn receipt_passthrough_strips_hop_by_hop() {
         axum::serve(listener, router).await.ok();
     });
 
+    // Capture the ephemeral address as the injected host value.
+    let injected_host = addr.to_string();
+
     let resp = reqwest::Client::new()
         .get(format!("http://{}/v1/models", addr))
-        .header("host", format!("{}", addr))      // hop-by-hop — must be stripped
+        .header("host", injected_host.clone())    // hop-by-hop — must be stripped
         .header("authorization", "Bearer test-key")
         .send()
         .await
@@ -2287,11 +2290,12 @@ async fn receipt_passthrough_strips_hop_by_hop() {
     // Verify the mock received exactly one request (proxy didn't swallow it).
     let reqs = mock_openai.received_requests().await.unwrap();
     assert_eq!(reqs.len(), 1, "upstream should have received exactly one request");
-    // The host header wiremock sees is the wiremock server's host, not localhost:4000.
+    // The host header forwarded upstream must NOT be the client-supplied host.
     let fwd_host = reqs[0].headers.get("host").map(|v| v.to_str().unwrap_or(""));
     assert!(
-        fwd_host.map(|h| !h.contains("4000")).unwrap_or(true),
-        "proxy port must not appear in forwarded Host"
+        fwd_host != Some(injected_host.as_str()),
+        "proxy must not forward the client-supplied Host header; got {:?}",
+        fwd_host
     );
 }
 

@@ -237,7 +237,7 @@ Set `ZEMTIK_MODE=receipt` to enable the Merkle receipt proxy. Does not require `
 | `ZEMTIK_SESSION_RECEIPTS_DB_PATH` | `~/.zemtik/session_receipts.db` | file path | Path to the SQLite session receipts database (WAL mode). |
 | `ZEMTIK_SIGNING_KEY_PATH` | `~/.zemtik/keys/` | directory path | Directory containing the Ed25519 signing keypair (`ed25519_signing_key` + `ed25519_verifying_key`). Keypair is generated on first run if absent. |
 | `ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | URL | Upstream Anthropic API for `/v1/messages`. Override for testing or self-hosted Anthropic-compatible endpoints. |
-| `OPENAI_BASE_URL` | `https://api.openai.com` | URL | Upstream OpenAI API for `/v1/chat/completions`. Set to `http://localhost:4000` in clients (Cursor, Windsurf) to route through the receipt proxy. |
+| `OPENAI_BASE_URL` | `https://api.openai.com` | URL | Upstream OpenAI API the receipt proxy forwards `/v1/chat/completions` requests to. This is the proxy's backend target — not a client setting. Client tools (Cursor, Windsurf) should point their "Base URL" at the proxy itself (`http://localhost:4000`). Override this variable when testing against a mock server or a self-hosted OpenAI-compatible endpoint. |
 
 CLI commands added by receipt mode:
 

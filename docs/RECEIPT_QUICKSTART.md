@@ -8,7 +8,7 @@
 
 ## What is a ZemtiK session receipt?
 
-A ZemtiK session receipt is a tamper-evident log of every API call your organization's Claude Desktop sent during one work session. Each call is recorded as a cryptographic hash — a mathematical fingerprint — not as content.
+A ZemtiK session receipt is a tamper-evident log of every AI API call your organization made during one work session — whether through Claude Desktop, Cursor, Windsurf, or any OpenAI-compatible client. Each call is recorded as a cryptographic hash — a mathematical fingerprint — not as content.
 
 The receipt is sealed with a digital signature. If anyone modifies the receipt after it was created, the signature becomes invalid.
 
@@ -93,7 +93,7 @@ Example response after a few API calls:
 | `closed_at` | When the session was sealed (after 30 minutes of inactivity or 4-hour cap) |
 | `leaf_count` | Number of API calls recorded |
 | `merkle_root` | SHA-256 Merkle tree root over all call hashes. Any modification invalidates this value. |
-| `signature` | Ed25519 digital signature over `merkle_root (32 bytes) \|\| session_id (UTF-8) \|\| leaf_count (u64 LE)`. Verify with `signing_key_id`. |
+| `signature` | Ed25519 digital signature. **v0.21.0+ payload:** `merkle_root (32 bytes) \|\| session_id (UTF-8) \|\| leaf_count (u64 LE) \|\| "anthropic:" \|\| anthropic_count (u64 LE) \|\| "openai:" \|\| openai_count (u64 LE)`. Pre-v0.21.0 receipts used the shorter format `merkle_root \|\| session_id \|\| leaf_count`. Verify with `signing_key_id`. |
 | `signing_key_id` | Fingerprint (SHA-256) of the public key that signed this receipt |
 | `signing_key_host` | Hostname of the machine that generated the signing key |
 | `signing_key_generated_at` | When the signing key was first created |
