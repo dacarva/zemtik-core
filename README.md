@@ -112,9 +112,9 @@ flowchart TD
 | **General Passthrough** | No table match + `ZEMTIK_GENERAL_PASSTHROUGH=1` | Anonymizer only; no data query | LLM latency |
 | **Document Mode** | `"zemtik_mode": "document"` in request | Anonymizer only; skips intent routing | LLM latency |
 | **Tunnel Mode** | `ZEMTIK_MODE=tunnel` | **None — measurement only.** FORK 1 forwards request unmodified; FORK 2 runs ZK verification in background | Zero added latency |
-| **Receipt Mode** | `ZEMTIK_MODE=receipt` | RFC6962 Merkle tree over all request/response SHA-256 hashes; Ed25519-signed session receipt persisted to SQLite | LLM latency |
+| **Unified Receipts** | Always-on (v0.24.0+) | RFC6962 Merkle tree over all request/response SHA-256 hashes; Ed25519-signed session receipt persisted to SQLite on every `zemtik proxy` invocation | LLM latency |
 
-On ZK and FastLane paths, raw transaction rows never leave the Zemtik process. **Tunnel Mode is a measurement mode, not a privacy enforcement mode** — use Standard Mode to enforce the perimeter. **Receipt Mode** generates a cryptographic audit trail for any Anthropic API session without requiring `schema_config.json`. See [docs/RECEIPT_QUICKSTART.md](docs/RECEIPT_QUICKSTART.md).
+On ZK and FastLane paths, raw transaction rows never leave the Zemtik process. **Tunnel Mode is a measurement mode, not a privacy enforcement mode** — use Standard Mode to enforce the perimeter. **Unified Receipts** (v0.24.0+) generate a cryptographic audit trail for every request without requiring `schema_config.json` — `ZEMTIK_MODE=receipt` is removed. See [docs/RECEIPT_QUICKSTART.md](docs/RECEIPT_QUICKSTART.md).
 
 ---
 
@@ -318,7 +318,7 @@ This repository is the MIT-licensed core layer. The commercial product adds:
 - [Supported Queries](docs/SUPPORTED_QUERIES.md) — v1 query contract, time expressions, error reference
 - [Intent Engine](docs/INTENT_ENGINE.md) — EmbeddingBackend, DeterministicTimeParser, confidence thresholds
 - [Tunnel Mode](docs/TUNNEL_MODE.md) — full config, audit record schema, dashboard endpoints, match status variants
-- [Receipt Mode Quickstart](docs/RECEIPT_QUICKSTART.md) — Merkle receipt proxy setup, `zemtik receipt show`, Python inclusion proof verification
+- [Receipt Quickstart](docs/RECEIPT_QUICKSTART.md) — Unified Merkle receipts (v0.24.0+), `zemtik receipt verify`, `zemtik receipt list`, migration from `ZEMTIK_MODE=receipt`
 - [MCP Attestation](docs/MCP_ATTESTATION.md) — `zemtik_analyze`, Claude Desktop setup, governed mode, audit schema
 - [Key Concepts](docs/CONCEPTS.md) — pseudonymization vs anonymization, token format, six lanes, vault lifecycle
 - [Industry Use Cases](docs/INDUSTRY_USE_CASES.md) — SQL schemas and `schema_config.json` examples per vertical
