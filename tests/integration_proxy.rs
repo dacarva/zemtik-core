@@ -2213,17 +2213,25 @@ async fn session_receipt_status_after_request() {
     // Drain the response body so the handler completes.
     let _ = resp.bytes().await;
 
-    // Short sleep — record_leaf is async; let the runtime settle.
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-
-    // Now check /receipt/status.
-    let status_resp = reqwest::Client::new()
-        .get(format!("http://{addr}/receipt/status"))
-        .send()
-        .await
-        .expect("GET /receipt/status failed");
-    assert_eq!(status_resp.status(), 200);
-    let body: Value = status_resp.json().await.expect("response must be JSON");
+    // Poll /receipt/status until status is "active"/"waiting" or timeout (1s).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    let body: Value = loop {
+        let r = reqwest::Client::new()
+            .get(format!("http://{addr}/receipt/status"))
+            .send()
+            .await
+            .expect("GET /receipt/status failed");
+        assert_eq!(r.status(), 200);
+        let b: Value = r.json().await.expect("response must be JSON");
+        let s = b["status"].as_str().unwrap_or("");
+        if s == "active" || s == "waiting" {
+            break b;
+        }
+        if std::time::Instant::now() >= deadline {
+            panic!("timed out waiting for /receipt/status to be active/waiting; last body: {b}");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
 
     let status = body["status"].as_str().unwrap_or("");
     assert!(

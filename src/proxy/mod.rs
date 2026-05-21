@@ -410,22 +410,27 @@ async fn build_proxy_router_with_state(config: AppConfig) -> anyhow::Result<(Rou
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-                let expired_keys: Vec<String> = {
+                // Collect (key, Arc) pairs while holding the map lock, then
+                // release the map lock before calling try_lock on each inner
+                // session — avoids holding both locks simultaneously.
+                let candidates: Vec<(String, _)> = {
                     let map = state_clone.session_store.lock().await;
-                    map.iter()
-                        .filter_map(|(k, sess_arc)| {
-                            if let Ok(sess) = sess_arc.try_lock() {
-                                if sess.idle_duration() >= session::IDLE_TIMEOUT || sess.age() >= session::MAX_AGE {
-                                    Some(k.clone())
-                                } else {
-                                    None
-                                }
+                    map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+                };
+                let expired_keys: Vec<String> = candidates
+                    .into_iter()
+                    .filter_map(|(k, sess_arc)| {
+                        if let Ok(sess) = sess_arc.try_lock() {
+                            if sess.idle_duration() >= session::IDLE_TIMEOUT || sess.age() >= session::MAX_AGE {
+                                Some(k)
                             } else {
                                 None
                             }
-                        })
-                        .collect()
-                };
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
                 for key in expired_keys {
                     session::close_and_sign(
                         &state_clone.session_store,

@@ -81,7 +81,7 @@ zemtik receipt list --limit 20
 ```
 
 Output:
-```
+```text
 Session ID                              Closed At                   Leaves    Anthropic    OpenAI
 ----------------------------------------------------------------------------------------------------
 550e8400-e29b-41d4-a716-446655440000    2026-05-21T18:32:10+00:00       12            7         5
@@ -95,7 +95,7 @@ zemtik receipt verify 550e8400-e29b-41d4-a716-446655440000
 ```
 
 **On success:**
-```
+```text
 VERIFIED: 12 leaves, root 0x3d4a7b2e..., signed by key 0xf8c1d23a...
   session_id:       550e8400-e29b-41d4-a716-446655440000
   started_at:       2026-05-21T14:00:00Z
@@ -107,7 +107,7 @@ VERIFIED: 12 leaves, root 0x3d4a7b2e..., signed by key 0xf8c1d23a...
 ```
 
 **On failure:**
-```
+```text
 ERROR: Signature invalid: Merkle root has been tampered. Expected signed root does not match computed root.
 ```
 
@@ -153,7 +153,7 @@ curl http://localhost:4000/public-key
 
 For each signed receipt, the Ed25519 signature covers:
 
-```
+```text
 merkle_root (32 bytes)
 || session_id (UUID, UTF-8)
 || leaf_count (u64 little-endian)
@@ -164,7 +164,7 @@ merkle_root (32 bytes)
 ```
 
 Each leaf is computed as:
-```
+```text
 SHA-256(0x00 || req_hash || resp_hash)
 ```
 

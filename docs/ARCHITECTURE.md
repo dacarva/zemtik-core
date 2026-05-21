@@ -298,7 +298,7 @@ ZK slow lane writes portable ZIP bundles under `~/.zemtik/receipts/` and rows in
 
 **Leaf construction (RFC6962):**
 
-```
+```text
 session_leaf(req_hash, resp_hash) = SHA-256(0x00 || req_hash || resp_hash)
 ```
 
@@ -306,7 +306,7 @@ session_leaf(req_hash, resp_hash) = SHA-256(0x00 || req_hash || resp_hash)
 
 **Ed25519 signature payload (canonical):**
 
-```
+```text
 merkle_root (32 bytes)
 || session_id (UUID, UTF-8)
 || leaf_count (u64 little-endian)

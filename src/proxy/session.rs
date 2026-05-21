@@ -120,18 +120,15 @@ pub async fn record_leaf(
     provider: &str,
     lane: &str,
 ) -> Option<u64> /* returns leaf_index on success */ {
-    // Ensure session exists for this store_key.
-    {
+    // Insert if absent AND clone the Arc in a single lock scope — prevents a
+    // TOCTOU window where close_and_sign could remove the entry between the
+    // two separate lock scopes that were here before.
+    let session_arc = {
         let mut map = store.lock().await;
         map.entry(store_key.to_owned())
-            .or_insert_with(|| Arc::new(TokioMutex::new(Session::new())));
-    }
-
-    // Acquire per-session lock (release HashMap lock first).
-    let session_arc = {
-        let map = store.lock().await;
-        map.get(store_key).cloned()
-    }?;
+            .or_insert_with(|| Arc::new(TokioMutex::new(Session::new())))
+            .clone()
+    };
 
     let mut session = session_arc.lock().await;
 
@@ -463,10 +460,12 @@ pub async fn handle_receipt_status(
     let uptime_secs = state.proxy_started_at.elapsed().as_secs();
 
     // Check if __global__ session exists in the store (active/waiting).
+    // Clone the Arc while holding the map lock, then drop the map lock before
+    // awaiting the inner session mutex — avoids holding both locks simultaneously.
     let session_info = {
-        let map = state.session_store.lock().await;
-        if let Some(sess_arc) = map.get("__global__") {
-            let sess = sess_arc.lock().await;
+        let sess_arc = state.session_store.lock().await.get("__global__").cloned();
+        if let Some(arc) = sess_arc {
+            let sess = arc.lock().await;
             Some((
                 sess.session_id.clone(),
                 sess.leaves.len() as u64,

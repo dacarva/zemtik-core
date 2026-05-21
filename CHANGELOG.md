@@ -21,7 +21,7 @@ All notable changes to this project will be documented in this file.
 
 ### Migration
 
-```
+```bash
 # Before (v0.23.x)
 ZEMTIK_MODE=receipt zemtik proxy
 zemtik receipt show --session last

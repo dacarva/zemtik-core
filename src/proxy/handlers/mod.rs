@@ -430,7 +430,15 @@ pub(super) async fn handle_messages(
         }
     }
 
-    let body_json: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let body_json: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return Ok((
+                axum::http::StatusCode::BAD_REQUEST,
+                axum::Json(serde_json::json!({"error": {"type": "invalid_request_error", "message": format!("Request body is not valid JSON: {e}")}})),
+            ).into_response());
+        }
+    };
     let request_hash = hex::encode(sha2::Sha256::digest(&body));
 
     // Always use __global__ store_key — consistent with all other lanes (fast/zk/general).
