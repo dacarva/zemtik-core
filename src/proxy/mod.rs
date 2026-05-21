@@ -45,13 +45,6 @@ use handlers::{handle_verify, handle_receipts_list, handle_models, handle_health
 
 pub(crate) mod session;
 
-/// Build the Axum router with all state wired up. Returns both the router and the
-/// Arc<ProxyState> so callers (e.g. run_proxy) can drain sessions on shutdown.
-pub(crate) async fn build_proxy_router_internal(config: AppConfig) -> anyhow::Result<(Router, Arc<ProxyState>)> {
-    let (app, state) = build_proxy_router_with_state(config).await?;
-    Ok((app, state))
-}
-
 /// Build the Axum router with all state wired up. Extracted from `run_proxy()` so
 /// integration tests can spin up a server on an ephemeral port without binding to a
 /// real address or requiring nargo/bb on PATH.
@@ -287,8 +280,13 @@ async fn build_proxy_router_with_state(config: AppConfig) -> anyhow::Result<(Rou
 
     // Open a second connection to the same receipts.db for session leaf/receipt writes.
     // SQLite allows multiple connections; the v11 migration has already created the tables.
+    // Enable WAL mode so concurrent writes (expiry task + request handlers) don't
+    // return SQLITE_BUSY, which would cause silent leaf drops.
     let session_db_conn = receipts::open_receipts_db(&config.receipts_db_path)
         .context("open session DB connection")?;
+    session_db_conn
+        .execute_batch("PRAGMA journal_mode=WAL;")
+        .context("enable WAL mode on session DB")?;
 
     let state = Arc::new(ProxyState {
         http_client: reqwest::Client::new(),
@@ -409,10 +407,6 @@ async fn build_proxy_router_with_state(config: AppConfig) -> anyhow::Result<(Rou
     // Spawn background session expiry task (60s tick).
     {
         let state_clone = Arc::clone(&state);
-        let sk = state.session_signing_key.clone();
-        let key_id = state.session_signing_key_id.clone();
-        let key_host = state.session_signing_key_host.clone();
-        let key_gen = state.session_signing_key_generated_at.clone();
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(60)).await;
@@ -436,7 +430,11 @@ async fn build_proxy_router_with_state(config: AppConfig) -> anyhow::Result<(Rou
                     session::close_and_sign(
                         &state_clone.session_store,
                         &state_clone.session_db,
-                        &key, &sk, &key_id, &key_host, &key_gen
+                        &key,
+                        &state_clone.session_signing_key,
+                        &state_clone.session_signing_key_id,
+                        &state_clone.session_signing_key_host,
+                        &state_clone.session_signing_key_generated_at,
                     ).await;
                 }
             }
@@ -494,7 +492,7 @@ pub async fn run_proxy(config: AppConfig) -> anyhow::Result<()> {
         );
     }
 
-    let (app, state) = build_proxy_router_internal(config).await?;
+    let (app, state) = build_proxy_router_with_state(config).await?;
     let listener = tokio::net::TcpListener::bind(&addr).await?;
 
     println!("╔══════════════════════════════════════════════════╗");

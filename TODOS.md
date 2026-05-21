@@ -1,5 +1,32 @@
 # TODOS
 
+## P2 — Streaming requests produce no Merkle leaf (added 2026-05-21, /review)
+
+- **What:** Streaming responses (`"stream": true`) through `/v1/messages` and GeneralLane `/v1/chat/completions` skip `record_leaf`. The client receives the response correctly, but no leaf is appended to the active Merkle session. The receipt is signed with fewer leaves than actual API calls made.
+- **Affected paths:**
+  - `POST /v1/messages` with `stream: true` → `src/proxy/handlers/mod.rs` streaming branch
+  - `POST /v1/chat/completions` → GeneralLane streaming branch → `src/proxy/lanes/general.rs`
+  - FastLane and ZK lane are unaffected (they don't support streaming — always buffer)
+- **What still works:** Anthropic and OpenAI streaming responses are delivered to clients correctly. The proxy itself functions. Only the audit trail (Merkle receipt) is incomplete.
+- **Root cause:** `stream_openai_passthrough` returns `(Response, oneshot::Receiver<[u8;32]>)`. The receiver fires with the response hash when the last SSE chunk arrives. Both streaming handlers drop `_hash_rx` instead of awaiting it and calling `record_leaf`.
+- **Fix approach:** Wrap `session_db` in `Arc<Mutex<Connection>>` instead of `Mutex<Connection>` directly in `ProxyState` so it can be cloned into a `tokio::spawn`. Then in each streaming branch:
+  ```rust
+  let (response, hash_rx) = stream_openai_passthrough(upstream).await;
+  let store = Arc::clone(&state.session_store);
+  let db = Arc::clone(&state.session_db); // requires Arc wrapping
+  tokio::spawn(async move {
+      if let Ok(resp_hash) = hash_rx.await {
+          session::record_leaf(&store, &db, &store_key, &req_arr, &resp_hash, provider, lane).await;
+      }
+  });
+  return Ok(response);
+  ```
+- **Impact on MCP:** None. MCP uses `mcp_proxy.rs` with completely separate attestation handlers — unaffected by this gap.
+- **Effort:** S (human: ~1h / CC: ~10min) — ProxyState field type change + two spawn blocks
+- **Priority:** P2 — affects audit completeness for any streaming Anthropic or GeneralLane deployment
+
+---
+
 ## P2 — Unified proxy: body size cap on /v1/chat/completions (added 2026-05-21, /plan-ceo-review)
 
 - **What:** Apply `axum::extract::DefaultBodyLimit::max(4 * 1024 * 1024)` to `/v1/chat/completions` only. Do NOT apply to `/v1/messages` (Anthropic endpoint supports PDFs and images which can exceed 4MB). `/v1/messages` may optionally get a higher cap (e.g. 32MB) but not the same 4MB limit.

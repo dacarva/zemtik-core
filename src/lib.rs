@@ -58,7 +58,8 @@ pub async fn run_proxy(config: AppConfig) -> Result<(), ZemtikError> {
     proxy::run_proxy(config).await.map_err(ZemtikError::from)
 }
 
-/// Re-exports for the session module — used by the CLI binary and integration tests.
+/// Re-exports for the session module — used by integration tests only.
+/// Not stable API — do not use outside tests/.
 #[doc(hidden)]
 pub mod session_test {
     pub use crate::proxy::session::{

@@ -414,17 +414,28 @@ pub(super) async fn handle_messages(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Response, ProxyError> {
+    // Authenticate: validate bearer token against ZEMTIK_PROXY_API_KEY (same check as
+    // /v1/chat/completions for anthropic/gemini providers).
+    if let Some(expected) = state.config.proxy_api_key.as_deref().filter(|k| !k.is_empty()) {
+        let provided = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "))
+            .unwrap_or("");
+        if !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
+            return Ok((
+                axum::http::StatusCode::UNAUTHORIZED,
+                axum::Json(serde_json::json!({"error": {"type": "authentication_error", "message": "Invalid ZEMTIK_PROXY_API_KEY"}})),
+            ).into_response());
+        }
+    }
+
     let body_json: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let request_hash = hex::encode(sha2::Sha256::digest(&body));
 
-    // Extract bearer token for session store_key.
-    let bearer = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
-        .map(|s| s.to_owned())
-        .unwrap_or_default();
-    let store_key = if bearer.is_empty() { "__global__".to_owned() } else { bearer.clone() };
+    // Always use __global__ store_key — consistent with all other lanes (fast/zk/general).
+    // Per-client session isolation is deferred (multi-tenant TODO).
+    let store_key = "__global__".to_owned();
 
     let is_streaming = body_json.get("stream").and_then(|v| v.as_bool()) == Some(true);
 
@@ -432,10 +443,13 @@ pub(super) async fn handle_messages(
     let anthropic_base = state.config.anthropic_base_url.trim_end_matches('/');
     let upstream_url = format!("{}/v1/messages", anthropic_base);
 
-    // Forward headers, inject Anthropic credentials.
+    // Forward headers, strip client credentials, inject Anthropic server-side credentials.
+    // Explicitly exclude 'authorization' and 'x-api-key' — the client's ZEMTIK_PROXY_API_KEY
+    // must not reach Anthropic. We inject x-api-key below with the operator's Anthropic key.
     let mut req_headers = reqwest::header::HeaderMap::new();
     for (k, v) in headers.iter() {
-        if !super::is_hop_by_hop(k.as_str()) {
+        let name = k.as_str();
+        if !super::is_hop_by_hop(name) && name != "authorization" && name != "x-api-key" {
             if let (Ok(name), Ok(val)) = (
                 reqwest::header::HeaderName::from_bytes(k.as_ref()),
                 reqwest::header::HeaderValue::from_bytes(v.as_bytes()),

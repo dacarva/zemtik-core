@@ -607,8 +607,9 @@ fn run_receipt_verify(config: config::AppConfig, session_id: &str) -> anyhow::Re
             .map_err(|_| anyhow::anyhow!("leaf_hash wrong length"))?;
         if computed_leaf != stored_leaf_arr {
             eprintln!(
-                "ERROR: Signature invalid: Merkle root has been tampered. \
-                 Expected signed root does not match computed root."
+                "ERROR: Leaf tampered at index {}: stored leaf hash does not match \
+                 hash recomputed from stored req_hash+resp_hash.",
+                expected_idx
             );
             std::process::exit(1);
         }
@@ -623,21 +624,33 @@ fn run_receipt_verify(config: config::AppConfig, session_id: &str) -> anyhow::Re
         .map_err(|_| anyhow::anyhow!("merkle_root wrong length"))?;
     if computed_root != stored_root_arr {
         eprintln!(
-            "ERROR: Signature invalid: Merkle root has been tampered. \
-             Expected signed root does not match computed root.\n\
+            "ERROR: Merkle root tampered: stored root does not match \
+             root recomputed from {} leaves.\n\
              Stored:   {}\n\
              Computed: {}",
-            receipt.merkle_root, computed_root_hex
+            leaf_hashes.len(), receipt.merkle_root, computed_root_hex
         );
         std::process::exit(1);
     }
 
     // 5. Load signing key and verify Ed25519 signature
-    let (_signing_key, verifying_key) = {
-        let (sk, _key_id, _host, _gen_at) = keys::load_signing_key_context(&config.keys_dir)
+    let verifying_key = {
+        let (sk, key_id, _host, _gen_at) = keys::load_signing_key_context(&config.keys_dir)
             .context("load signing key for verification")?;
-        let vk = sk.verifying_key();
-        (sk, vk)
+        // Verify the loaded key matches the key_id recorded in the receipt.
+        // A replaced/rotated key would produce a different key_id and must fail here.
+        if key_id != receipt.signing_key_id {
+            eprintln!(
+                "ERROR: Signing key mismatch.\n\
+                 Receipt was signed by key: {}\n\
+                 Loaded key has ID:         {}\n\
+                 The receipt cannot be verified with the current key. \
+                 If the key was rotated, restore the original bank_sk.",
+                receipt.signing_key_id, key_id
+            );
+            std::process::exit(1);
+        }
+        sk.verifying_key()
     };
 
     // Reconstruct canonical signature payload (v0.21 format)
@@ -674,8 +687,10 @@ fn run_receipt_verify(config: config::AppConfig, session_id: &str) -> anyhow::Re
         }
         Err(_) => {
             eprintln!(
-                "ERROR: Signature invalid: Merkle root has been tampered. \
-                 Expected signed root does not match computed root."
+                "ERROR: Signature invalid: Ed25519 verification failed. \
+                 The receipt may have been tampered with or was signed by a different key.\n\
+                 Receipt claims signing_key_id: {}",
+                receipt.signing_key_id
             );
             std::process::exit(1);
         }

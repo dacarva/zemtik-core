@@ -1,13 +1,5 @@
 use sha2::{Digest, Sha256};
 
-/// Compute the SHA-256 hash of a request body for use as a Merkle leaf input.
-///
-/// The hash is computed over the raw bytes of the request body, not the JSON
-/// serialization. This matches the standard practice of hashing the wire bytes.
-pub fn proxy_merkle_leaf(req_bytes: &[u8]) -> [u8; 32] {
-    Sha256::digest(req_bytes).into()
-}
-
 /// Compute a Merkle root from a list of leaf hashes using RFC6962 binary tree hashing.
 ///
 /// Empty list: returns all-zeros (convention, not valid in production sessions).
@@ -62,13 +54,6 @@ pub fn session_leaf(req_hash: &[u8; 32], resp_hash: &[u8; 32]) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn proxy_merkle_leaf_is_sha256() {
-        let data = b"hello";
-        let expected: [u8; 32] = Sha256::digest(data).into();
-        assert_eq!(proxy_merkle_leaf(data), expected);
-    }
 
     #[test]
     fn merkle_root_empty_is_zeros() {

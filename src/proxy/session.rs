@@ -332,7 +332,6 @@ fn write_session_receipt(
 // DB read helpers
 // ---------------------------------------------------------------------------
 
-#[allow(dead_code)]
 pub struct SessionReceiptRow {
     pub session_id: String,
     pub started_at: String,
@@ -371,7 +370,6 @@ pub fn get_latest_session_receipt(conn: &Connection) -> anyhow::Result<Option<Se
     }
 }
 
-#[allow(dead_code)]
 pub fn list_session_receipts(conn: &Connection, limit: usize) -> anyhow::Result<Vec<SessionReceiptRow>> {
     let mut stmt = conn.prepare(
         "SELECT id, started_at, closed_at, leaf_count, merkle_root,
@@ -399,10 +397,8 @@ pub fn list_session_receipts(conn: &Connection, limit: usize) -> anyhow::Result<
 }
 
 /// A single session leaf row: (leaf_index, leaf_hash, req_hash, resp_hash, provider, lane).
-#[allow(dead_code)]
 pub type SessionLeafRow = (u64, String, String, String, String, String);
 
-#[allow(dead_code)]
 pub fn get_session_leaves(conn: &Connection, session_id: &str) -> anyhow::Result<Vec<SessionLeafRow>> {
     // Returns: (leaf_index, leaf_hash, req_hash, resp_hash, provider, lane)
     let mut stmt = conn.prepare(
@@ -426,7 +422,6 @@ pub fn get_session_leaves(conn: &Connection, session_id: &str) -> anyhow::Result
     Ok(leaves)
 }
 
-#[allow(dead_code)]
 pub fn get_session_receipt_by_id(conn: &Connection, session_id: &str) -> anyhow::Result<Option<SessionReceiptRow>> {
     let mut stmt = conn.prepare(
         "SELECT id, started_at, closed_at, leaf_count, merkle_root,

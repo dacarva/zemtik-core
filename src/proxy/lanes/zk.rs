@@ -233,7 +233,11 @@ pub(in crate::proxy) async fn handle_zk_slow_lane(
     {
         let resp_bytes = serde_json::to_vec(&resp_body).unwrap_or_default();
         let resp_hash_zk: [u8; 32] = Sha256::digest(&resp_bytes).into();
-        let provider_zk = if state.config.llm_provider == "anthropic" { "anthropic" } else { "openai" };
+        let provider_zk = match state.config.llm_provider.as_str() {
+            "anthropic" => "anthropic",
+            "gemini" => "gemini",
+            _ => "openai",
+        };
         session::record_leaf(
             &state.session_store,
             &state.session_db,
