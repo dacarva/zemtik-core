@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [0.24.0] - unreleased
+## [0.24.0] - 2026-05-21
 
 ### Breaking changes
 
