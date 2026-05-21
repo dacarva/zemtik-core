@@ -210,7 +210,7 @@ pub(in crate::proxy) async fn handle_general_lane(
             .await
             .map_err(|e| ProxyError::Internal(anyhow::anyhow!("GeneralLane streaming error: {}", e)))?;
 
-        let mut resp = stream_openai_passthrough(upstream).await;
+        let (mut resp, _hash_rx) = stream_openai_passthrough(upstream).await;
         resp.headers_mut().insert(
             HeaderName::from_static("x-zemtik-engine"),
             HeaderValue::from_static("general_lane"),

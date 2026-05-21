@@ -7,13 +7,14 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::Json;
 use chrono::Utc;
 use serde_json::Value;
+use sha2::Digest;
 use uuid::Uuid;
 
 use constant_time_eq::constant_time_eq;
 use crate::anonymizer::{build_channel, check_sidecar_health, SidecarHealth};
 use crate::proxy::state::ProxyState;
 use crate::proxy::ui::{render_verify_page, render_receipts_list, render_not_found};
-use crate::proxy::ProxyError;
+use crate::proxy::{ProxyError, session};
 use crate::receipts;
 
 /// Serve the /verify/:id page — server-rendered HTML receipt.
@@ -401,4 +402,112 @@ pub(super) async fn handle_anonymize_preview(
             ).into_response())
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// POST /v1/messages — Anthropic-compatible passthrough with Merkle leaf recording
+// ---------------------------------------------------------------------------
+
+/// Handle POST /v1/messages — Anthropic-compatible passthrough with leaf recording.
+/// Forwards the request to the configured Anthropic base URL and records a Merkle leaf.
+pub(super) async fn handle_messages(
+    State(state): State<Arc<ProxyState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Response, ProxyError> {
+    let body_json: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let request_hash = hex::encode(sha2::Sha256::digest(&body));
+
+    // Extract bearer token for session store_key.
+    let bearer = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .map(|s| s.to_owned())
+        .unwrap_or_default();
+    let store_key = if bearer.is_empty() { "__global__".to_owned() } else { bearer.clone() };
+
+    let is_streaming = body_json.get("stream").and_then(|v| v.as_bool()) == Some(true);
+
+    // Forward to Anthropic base URL /v1/messages.
+    let anthropic_base = state.config.anthropic_base_url.trim_end_matches('/');
+    let upstream_url = format!("{}/v1/messages", anthropic_base);
+
+    // Forward headers, inject Anthropic credentials.
+    let mut req_headers = reqwest::header::HeaderMap::new();
+    for (k, v) in headers.iter() {
+        if !super::is_hop_by_hop(k.as_str()) {
+            if let (Ok(name), Ok(val)) = (
+                reqwest::header::HeaderName::from_bytes(k.as_ref()),
+                reqwest::header::HeaderValue::from_bytes(v.as_bytes()),
+            ) {
+                req_headers.insert(name, val);
+            }
+        }
+    }
+    if let Some(key) = &state.config.anthropic_api_key {
+        if let Ok(v) = reqwest::header::HeaderValue::from_str(key) {
+            req_headers.insert("x-api-key", v);
+        }
+    }
+    req_headers.insert(
+        "anthropic-version",
+        reqwest::header::HeaderValue::from_static("2023-06-01"),
+    );
+    req_headers.insert(
+        "content-type",
+        reqwest::header::HeaderValue::from_static("application/json"),
+    );
+
+    let upstream_resp = state.http_client
+        .post(&upstream_url)
+        .headers(req_headers)
+        .body(body.to_vec())
+        .send()
+        .await
+        .map_err(|e| ProxyError::Internal(anyhow::anyhow!("upstream /v1/messages: {}", e)))?;
+
+    let req_arr: [u8; 32] = hex::decode(&request_hash)
+        .unwrap_or_default()
+        .try_into()
+        .unwrap_or([0u8; 32]);
+
+    if is_streaming {
+        // Phase 2: capture hash but leaf recording for streaming deferred.
+        // SSE responses don't buffer, so leaf recording happens when stream completes
+        // (hash_rx.await). For now, passthrough without leaf recording.
+        let (response, _hash_rx) = super::stream_openai_passthrough(upstream_resp).await;
+        return Ok(response);
+    }
+
+    // Non-streaming: buffer response, hash, record leaf.
+    let status = upstream_resp.status();
+    let resp_headers = upstream_resp.headers().clone();
+    let resp_bytes = upstream_resp.bytes().await
+        .map_err(|e| ProxyError::Internal(anyhow::anyhow!("read upstream /v1/messages body: {}", e)))?;
+    let resp_hash: [u8; 32] = sha2::Sha256::digest(&resp_bytes).into();
+
+    let leaf_idx = session::record_leaf(
+        &state.session_store,
+        &state.session_db,
+        &store_key,
+        &req_arr,
+        &resp_hash,
+        "anthropic",
+        "passthrough",
+    ).await;
+
+    let mut response_builder = axum::response::Response::builder().status(status.as_u16());
+    for (k, v) in resp_headers.iter() {
+        if !super::is_hop_by_hop(k.as_str()) {
+            response_builder = response_builder.header(k.as_str(), v.as_bytes());
+        }
+    }
+    if let Some(idx) = leaf_idx {
+        response_builder = response_builder.header("x-zemtik-leaf-index", idx.to_string());
+    }
+    let response = response_builder
+        .body(axum::body::Body::from(resp_bytes))
+        .map_err(|e| ProxyError::Internal(anyhow::anyhow!("build response: {}", e)))?;
+    Ok(response)
 }

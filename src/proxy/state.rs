@@ -9,6 +9,7 @@ use crate::intent::IntentBackend;
 use crate::llm_backend::LlmBackend;
 use crate::types::{SchemaValidationResult, SignatureData};
 use crate::bundle;
+use super::session::SessionStore;
 
 pub(crate) struct ProxyState {
     pub(crate) http_client: reqwest::Client,
@@ -76,6 +77,19 @@ pub(crate) struct ProxyState {
     /// Lazy gRPC client for the anonymizer sidecar. Clone per request (tonic client is cheap to clone).
     /// None when ZEMTIK_ANONYMIZER_ENABLED=false.
     pub(crate) anonymizer_client: Option<AnonymizerGrpcClient>,
+    /// Active Merkle session store. Keyed by API key bearer token (or "__global__" for unauthenticated).
+    pub(crate) session_store: SessionStore,
+    /// SQLite connection for session_receipts and session_leaves writes.
+    /// std::sync::Mutex — same pattern as receipts_db. Never hold across .await.
+    pub(crate) session_db: std::sync::Mutex<Connection>,
+    /// ed25519 signing key for session close_and_sign (derived from bank_sk).
+    pub(crate) session_signing_key: ed25519_dalek::SigningKey,
+    /// Signing key metadata for session receipts.
+    pub(crate) session_signing_key_id: String,
+    pub(crate) session_signing_key_host: String,
+    pub(crate) session_signing_key_generated_at: String,
+    /// When this proxy instance started — used by /receipt/status proxy_uptime_secs.
+    pub(crate) proxy_started_at: std::time::Instant,
 }
 
 // Results returned from the blocking ZK pipeline (includes optional bundle).

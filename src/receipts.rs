@@ -218,6 +218,43 @@ pub fn run_migration(conn: &Connection) -> anyhow::Result<()> {
         .context("apply migration v10")?;
     }
 
+    if version < 11 {
+        conn.execute_batch(
+            "BEGIN;
+             CREATE TABLE IF NOT EXISTS session_receipts (
+                 id                       TEXT PRIMARY KEY,
+                 started_at               TEXT NOT NULL,
+                 closed_at                TEXT NOT NULL,
+                 leaf_count               INTEGER NOT NULL,
+                 merkle_root              TEXT NOT NULL,
+                 anthropic_count          INTEGER NOT NULL DEFAULT 0,
+                 openai_count             INTEGER NOT NULL DEFAULT 0,
+                 signing_key_id           TEXT NOT NULL,
+                 signing_key_host         TEXT NOT NULL,
+                 signing_key_generated_at TEXT NOT NULL,
+                 signature                TEXT NOT NULL,
+                 schema_version           TEXT NOT NULL DEFAULT 'v1'
+             );
+             CREATE TABLE IF NOT EXISTS session_leaves (
+                 id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                 session_id TEXT NOT NULL,
+                 leaf_index INTEGER NOT NULL,
+                 leaf_hash  TEXT NOT NULL,
+                 req_hash   TEXT NOT NULL,
+                 resp_hash  TEXT NOT NULL,
+                 lane       TEXT NOT NULL,
+                 provider   TEXT NOT NULL DEFAULT 'openai',
+                 created_at TEXT NOT NULL,
+                 UNIQUE (session_id, leaf_index)
+             );
+             CREATE INDEX IF NOT EXISTS idx_session_receipts_closed_at
+                 ON session_receipts(closed_at DESC);
+             PRAGMA user_version = 11;
+             COMMIT;",
+        )
+        .context("apply migration v11")?;
+    }
+
     Ok(())
 }
 
