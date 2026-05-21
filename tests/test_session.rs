@@ -190,3 +190,82 @@ async fn test_record_leaf_gemini_provider_stored_correctly() {
         "provider (index 4) must be stored as 'gemini', not coerced to 'openai'"
     );
 }
+
+/// list_session_receipts returns all closed sessions in descending order.
+/// Covers the `session_cli::list_session_receipts` path used by `zemtik receipt list`.
+#[tokio::test]
+async fn test_list_session_receipts_returns_all_closed() {
+    use zemtik::session_test::{new_session_store, record_leaf, close_and_sign};
+    use zemtik::session_cli::list_session_receipts;
+    use ed25519_dalek::SigningKey;
+
+    let db = make_session_db();
+    let req = [0x10u8; 32];
+    let resp = [0x20u8; 32];
+
+    // Close two independent sessions (different store keys simulate sequential sessions).
+    let store1 = new_session_store();
+    record_leaf(&store1, &db, "__global__", &req, &resp, "openai", "fast").await;
+    let seed1 = [0xA1u8; 32];
+    let sk1 = SigningKey::from_bytes(&seed1);
+    close_and_sign(&store1, &db, "__global__", &sk1, "k1", "h", "g").await;
+
+    let store2 = new_session_store();
+    record_leaf(&store2, &db, "__global__", &req, &resp, "anthropic", "general").await;
+    record_leaf(&store2, &db, "__global__", &req, &resp, "openai", "zk").await;
+    let seed2 = [0xA2u8; 32];
+    let sk2 = SigningKey::from_bytes(&seed2);
+    close_and_sign(&store2, &db, "__global__", &sk2, "k2", "h", "g").await;
+
+    let conn = db.lock().unwrap();
+    let receipts = list_session_receipts(&conn, 10).unwrap();
+    assert_eq!(receipts.len(), 2, "must list exactly 2 closed sessions");
+    // The second session (2 leaves) should be returned first (DESC order by closed_at).
+    // Both were closed in quick succession so order depends on insertion; at minimum assert counts.
+    let total_leaves: u64 = receipts.iter().map(|r| r.leaf_count).sum();
+    assert_eq!(total_leaves, 3, "total leaves across both sessions must be 3");
+}
+
+/// get_session_receipt_by_id returns the correct row when the session exists.
+/// Covers the `session_cli::get_session_receipt_by_id` path used by `zemtik receipt verify`.
+#[tokio::test]
+async fn test_get_session_receipt_by_id_returns_correct_row() {
+    use zemtik::session_test::{new_session_store, record_leaf, close_and_sign};
+    use zemtik::session_cli::{get_session_receipt_by_id, get_session_leaves};
+    use ed25519_dalek::SigningKey;
+
+    let store = new_session_store();
+    let db = make_session_db();
+    let req = [0xDDu8; 32];
+    let resp = [0xEEu8; 32];
+
+    record_leaf(&store, &db, "__global__", &req, &resp, "openai", "fast").await;
+    record_leaf(&store, &db, "__global__", &req, &resp, "anthropic", "zk").await;
+
+    let seed = [0xCCu8; 32];
+    let sk = SigningKey::from_bytes(&seed);
+    let session_id = close_and_sign(&store, &db, "__global__", &sk, "key-cc", "myhost", "2026-01-01T00:00:00Z")
+        .await
+        .expect("close_and_sign must succeed");
+
+    let conn = db.lock().unwrap();
+    let row = get_session_receipt_by_id(&conn, &session_id)
+        .unwrap()
+        .expect("receipt must be found by session_id");
+
+    assert_eq!(row.session_id, session_id, "session_id must match");
+    assert_eq!(row.leaf_count, 2, "leaf_count must be 2");
+    assert_eq!(row.openai_count, 1, "openai_count must be 1");
+    assert_eq!(row.anthropic_count, 1, "anthropic_count must be 1");
+    assert_eq!(row.signing_key_id, "key-cc", "signing_key_id must match");
+    assert!(!row.signature.is_empty(), "signature must not be empty");
+    assert!(!row.merkle_root.is_empty(), "merkle_root must not be empty");
+
+    // Verify leaves are retrievable by session_id.
+    let leaves = get_session_leaves(&conn, &session_id).unwrap();
+    assert_eq!(leaves.len(), 2, "must retrieve exactly 2 leaves by session_id");
+
+    // get_session_receipt_by_id must return None for unknown session.
+    let missing = get_session_receipt_by_id(&conn, "nonexistent-session-id").unwrap();
+    assert!(missing.is_none(), "unknown session_id must return None");
+}

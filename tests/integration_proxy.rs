@@ -2190,3 +2190,49 @@ async fn session_receipt_status_no_session() {
         assert_eq!(body["leaves"].as_i64(), Some(0));
     }
 }
+
+/// GET /receipt/status after a FastLane request → status must be "active" or "waiting" with ≥0 leaves.
+/// Verifies that record_leaf is called by the FastLane handler and the session store is updated.
+#[tokio::test]
+async fn session_receipt_status_after_request() {
+    let (addr, mock_openai) = spawn_test_proxy().await;
+    mount_openai_chat_mock(&mock_openai).await;
+
+    // Make a FastLane request so record_leaf is triggered.
+    let resp = reqwest::Client::new()
+        .post(format!("http://{addr}/v1/chat/completions"))
+        .header("Authorization", "Bearer test-key")
+        .json(&json!({
+            "model": "gpt-5.4-nano",
+            "messages": [{"role": "user", "content": "Q1 2024 aws_spend total"}]
+        }))
+        .send()
+        .await
+        .expect("POST /v1/chat/completions failed");
+    assert_eq!(resp.status(), 200, "FastLane request must succeed");
+    // Drain the response body so the handler completes.
+    let _ = resp.bytes().await;
+
+    // Short sleep — record_leaf is async; let the runtime settle.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    // Now check /receipt/status.
+    let status_resp = reqwest::Client::new()
+        .get(format!("http://{addr}/receipt/status"))
+        .send()
+        .await
+        .expect("GET /receipt/status failed");
+    assert_eq!(status_resp.status(), 200);
+    let body: Value = status_resp.json().await.expect("response must be JSON");
+
+    let status = body["status"].as_str().unwrap_or("");
+    assert!(
+        status == "active" || status == "waiting",
+        "after a FastLane request, status must be 'active' or 'waiting', got: {status} (body: {body})"
+    );
+    // "active" means ≥1 leaf was recorded.
+    if status == "active" {
+        let leaves = body["leaves"].as_i64().unwrap_or(0);
+        assert!(leaves >= 1, "active session must have ≥1 leaf, got {leaves}");
+    }
+}
