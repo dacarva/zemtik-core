@@ -98,7 +98,7 @@ fn test_migration_on_fresh_db() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 10, "expected migration to reach version 10");
+    assert_eq!(version, 11, "expected migration to reach version 11");
 }
 
 #[test]
@@ -108,7 +108,7 @@ fn test_migration_idempotent() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 10, "migration should be idempotent at version 10");
+    assert_eq!(version, 11, "migration should be idempotent at version 11");
 }
 
 #[test]
@@ -155,7 +155,7 @@ fn test_migration_v2_to_v3() {
     let version_after: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version_after, 10, "v2→v10 migration must bump to version 10");
+    assert_eq!(version_after, 11, "v2→v11 migration must bump to version 11");
 
     // Verify the column exists
     let col_count: i64 = conn
@@ -220,7 +220,7 @@ fn test_migration_v4_to_v5() {
     let version_after: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version_after, 10, "v4→v10 migration must bump to version 10");
+    assert_eq!(version_after, 11, "v4→v11 migration must bump to version 11");
 
     // Regression: ISSUE-001 — actual_row_count column missing after v4→v5 migration
     // Found by /qa on 2026-04-07
@@ -407,7 +407,7 @@ fn test_migration_v5_to_v6_adds_rewrite_columns() {
     let version_after: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version_after, 10, "v5→v10 migration must bump to version 10");
+    assert_eq!(version_after, 11, "v5→v11 migration must bump to version 11");
 
     for col in &["rewrite_method", "rewritten_query"] {
         let count: i64 = conn
@@ -467,7 +467,7 @@ fn test_migration_v6_to_v7_adds_index() {
     let version_after: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version_after, 10, "v6→v10 migration must bump to version 10");
+    assert_eq!(version_after, 11, "v6→v11 migration must bump to version 11");
 
     let idx_count: i64 = conn
         .query_row(
@@ -627,7 +627,7 @@ fn test_migration_v8_to_v9_adds_evidence_json_column() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 10, "v8→v10 migration must bump to version 10");
+    assert_eq!(version, 11, "v8→v11 migration must bump to version 11");
 
     let col_count: i64 = conn
         .query_row(
@@ -679,7 +679,7 @@ fn test_migration_v9_to_v10_adds_llm_provider_column() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 10, "v9→v10 migration must bump to version 10");
+    assert_eq!(version, 11, "v9→v11 migration must bump to version 11");
 
     let col_count: i64 = conn
         .query_row(
@@ -689,4 +689,114 @@ fn test_migration_v9_to_v10_adds_llm_provider_column() {
         )
         .unwrap();
     assert_eq!(col_count, 1, "llm_provider column must exist after v10 migration");
+}
+
+// ---------------------------------------------------------------------------
+// v11 migration tests (session_receipts + session_leaves tables)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_v11_migration_creates_session_tables() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS receipts (
+            receipt_id   TEXT PRIMARY KEY,
+            bundle_path  TEXT NOT NULL,
+            proof_status TEXT NOT NULL,
+            circuit_hash TEXT NOT NULL,
+            bb_version   TEXT NOT NULL,
+            prompt_hash  TEXT NOT NULL,
+            request_hash TEXT NOT NULL,
+            created_at   TEXT NOT NULL
+        );",
+    ).unwrap();
+    run_migration(&conn).unwrap();
+
+    // Verify session_receipts table exists and is empty.
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM session_receipts",
+        [],
+        |r| r.get(0),
+    ).unwrap();
+    assert_eq!(count, 0, "session_receipts table must exist and be empty");
+
+    // Verify session_leaves table exists and is empty.
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM session_leaves",
+        [],
+        |r| r.get(0),
+    ).unwrap();
+    assert_eq!(count, 0, "session_leaves table must exist and be empty");
+
+    // Verify user_version = 11.
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+    assert_eq!(version, 11, "v11 migration must set user_version=11");
+}
+
+#[test]
+fn test_write_session_leaf_direct() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS receipts (
+            receipt_id   TEXT PRIMARY KEY,
+            bundle_path  TEXT NOT NULL,
+            proof_status TEXT NOT NULL,
+            circuit_hash TEXT NOT NULL,
+            bb_version   TEXT NOT NULL,
+            prompt_hash  TEXT NOT NULL,
+            request_hash TEXT NOT NULL,
+            created_at   TEXT NOT NULL
+        );",
+    ).unwrap();
+    run_migration(&conn).unwrap();
+
+    conn.execute(
+        "INSERT INTO session_leaves
+            (session_id, leaf_index, leaf_hash, req_hash, resp_hash, lane, provider, created_at)
+         VALUES ('s1', 0, 'leaf0', 'req0', 'resp0', 'fast', 'openai', '2026-01-01T00:00:00Z')",
+        [],
+    ).unwrap();
+
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM session_leaves WHERE session_id = 's1'",
+        [],
+        |r| r.get(0),
+    ).unwrap();
+    assert_eq!(count, 1, "leaf insert must succeed");
+}
+
+#[test]
+fn test_write_session_receipt_direct() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS receipts (
+            receipt_id   TEXT PRIMARY KEY,
+            bundle_path  TEXT NOT NULL,
+            proof_status TEXT NOT NULL,
+            circuit_hash TEXT NOT NULL,
+            bb_version   TEXT NOT NULL,
+            prompt_hash  TEXT NOT NULL,
+            request_hash TEXT NOT NULL,
+            created_at   TEXT NOT NULL
+        );",
+    ).unwrap();
+    run_migration(&conn).unwrap();
+
+    conn.execute(
+        "INSERT INTO session_receipts
+            (id, started_at, closed_at, leaf_count, merkle_root,
+             anthropic_count, openai_count, signing_key_id,
+             signing_key_host, signing_key_generated_at, signature, schema_version)
+         VALUES ('sid', '2026-01-01T00:00:00Z', '2026-01-01T01:00:00Z', 3,
+                 'abcdef', 0, 3, 'kid', 'host', '2026-01-01Z', 'sig', 'v1')",
+        [],
+    ).unwrap();
+
+    let (leaf_count, merkle_root): (i64, String) = conn.query_row(
+        "SELECT leaf_count, merkle_root FROM session_receipts WHERE id = 'sid'",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    ).unwrap();
+    assert_eq!(leaf_count, 3);
+    assert_eq!(merkle_root, "abcdef");
 }

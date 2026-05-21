@@ -16,7 +16,7 @@ use crate::types::{
     AuditRecord, OpenAiRequestLog, OpenAiResponseLog, QueryParams, TokenUsage,
 };
 use crate::{audit, bundle, db, evidence, prover, receipts};
-use super::super::state::{ProxyState, ZkPipelineResult};
+use super::super::{session, state::{ProxyState, ZkPipelineResult}};
 use super::super::ProxyError;
 use super::super::compute_prompt_hash_field;
 use super::zemtik_evidence_envelope;
@@ -214,12 +214,40 @@ pub(in crate::proxy) async fn handle_zk_slow_lane(
         }
     }
 
+    // Compute req_hash from the body (with ZK message injected) before LLM call.
+    let req_hash_zk: [u8; 32] = {
+        let req_bytes = serde_json::to_vec(&body).unwrap_or_default();
+        Sha256::digest(&req_bytes).into()
+    };
+    // Merkle session: always use __global__ so /receipt/status reflects all requests.
+    let store_key_zk = "__global__";
+
     let (status_u16_zk, mut resp_body) = state
         .llm_backend
         .complete(&body, &api_key)
         .await
         .context("forward to LLM backend")
         .map_err(ProxyError::Internal)?;
+
+    // Record Merkle leaf for this ZK SlowLane request.
+    {
+        let resp_bytes = serde_json::to_vec(&resp_body).unwrap_or_default();
+        let resp_hash_zk: [u8; 32] = Sha256::digest(&resp_bytes).into();
+        let provider_zk = match state.config.llm_provider.as_str() {
+            "anthropic" => "anthropic",
+            "gemini" => "gemini",
+            _ => "openai",
+        };
+        session::record_leaf(
+            &state.session_store,
+            &state.session_db,
+            store_key_zk,
+            &req_hash_zk,
+            &resp_hash_zk,
+            provider_zk,
+            "zk",
+        ).await;
+    }
 
     // Strip internal Anthropic resolved_model field; inject into zemtik_meta later
     let zk_resolved_model = if let Some(obj) = resp_body.as_object_mut() {

@@ -2,6 +2,47 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.24.0] - 2026-05-21
+
+### Breaking changes
+
+- **`ZEMTIK_MODE=receipt` removed.** The dedicated receipt proxy mode has been deleted. Merkle session receipts are now always-on in the standard proxy — every request through `zemtik proxy` automatically generates a signed RFC6962 Merkle leaf. No `ZEMTIK_MODE=receipt` required.
+- **`zemtik receipt show` and `zemtik receipt setup` retired.** Both commands exit 1 with a migration message.
+- **`zemtik status` removed.** Use `curl http://localhost:4000/receipt/status` or `GET /receipt/status` instead.
+- **`ZEMTIK_SESSION_RECEIPTS_DB_PATH` removed.** Session receipts are now stored in `receipts.db` (v11 migration adds `session_receipts` and `session_leaves` tables).
+- **`src/receipt_mode.rs` deleted.** The `build_receipt_router` function and `ReceiptState` type are gone; integration tests that used them have been replaced with session-based tests.
+
+### Added
+
+- **`zemtik receipt verify <session_id>`**: verifies a closed session receipt — validates contiguous leaf indices, recomputes Merkle root from stored req/resp hashes, checks Ed25519 signature. Exits 0 on success, 1 on failure with a specific error message.
+- **`zemtik receipt list [--limit N]`**: lists recent closed session receipts from `receipts.db`, showing session ID, close time, leaf counts by provider.
+- **Unified Merkle receipts (Phase 1–3)**: `SessionStore`, `record_leaf`, `close_and_sign` wired into every lane (FastLane, ZK, General, passthrough). `GET /receipt/status` and `GET /receipt/latest` added to standard proxy. Background 60 s expiry task. 5 s graceful shutdown drain.
+- **`docs/RECEIPT_QUICKSTART.md`** rewritten: migration guide with old-vs-new command table, failure message catalog, signature payload spec.
+
+### Migration
+
+```bash
+# Before (v0.23.x)
+ZEMTIK_MODE=receipt zemtik proxy
+zemtik receipt show --session last
+
+# After (v0.24.0+)
+zemtik proxy                                      # receipts are always on
+zemtik receipt list                               # list closed sessions
+zemtik receipt verify <session_id>                # verify a specific session
+curl http://localhost:4000/receipt/status         # live session status
+```
+
+---
+
+## [0.23.0] - unreleased
+
+### Deprecated
+
+- **`ZEMTIK_MODE=receipt` is deprecated** and will be removed in v0.24.0. The dedicated receipt proxy mode is being replaced by always-on Merkle receipts in the standard proxy. Starting with this release, `ZEMTIK_MODE=receipt` still works but emits a deprecation warning. Migrate before upgrading to v0.24.0.
+
+---
+
 ## [0.22.0] - 2026-05-20
 
 ### Added

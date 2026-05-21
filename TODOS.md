@@ -1,13 +1,69 @@
 # TODOS
 
-## P3 — Receipt proxy: request body size cap (added 2026-05-19, /plan-ceo-review)
+## P2 — Streaming requests produce no Merkle leaf (added 2026-05-21, /review)
 
-- **What:** Add an Axum body size limit to `handle_messages` and `handle_chat_completions`. Both handlers buffer the full request body as `Bytes` before SHA-256 hashing — no cap today.
-- **Why:** Very large payloads (multi-MB context windows, accidental file uploads) could OOM the proxy. LLM clients rarely exceed 1MB in practice, so risk is low now, but grows as context windows expand.
-- **Context:** Surfaced by outside voice during CEO review of feat/merkle-receipt-universal-provider. Pre-existing gap (handle_messages) now present on two handlers. Fix: `axum::extract::DefaultBodyLimit::max(4 * 1024 * 1024)` layer on the Axum router, returning 413 on overflow.
-- **Effort:** S (human: ~30 min / CC: ~5 min)
-- **Priority:** P3 — no user-visible risk at current scale; revisit when proxy sees >10 concurrent users
-- **Depends on:** Nothing
+- **What:** Streaming responses (`"stream": true`) through `/v1/messages` and GeneralLane `/v1/chat/completions` skip `record_leaf`. The client receives the response correctly, but no leaf is appended to the active Merkle session. The receipt is signed with fewer leaves than actual API calls made.
+- **Affected paths:**
+  - `POST /v1/messages` with `stream: true` → `src/proxy/handlers/mod.rs` streaming branch
+  - `POST /v1/chat/completions` → GeneralLane streaming branch → `src/proxy/lanes/general.rs`
+  - FastLane and ZK lane are unaffected (they don't support streaming — always buffer)
+- **What still works:** Anthropic and OpenAI streaming responses are delivered to clients correctly. The proxy itself functions. Only the audit trail (Merkle receipt) is incomplete.
+- **Root cause:** `stream_openai_passthrough` returns `(Response, oneshot::Receiver<[u8;32]>)`. The receiver fires with the response hash when the last SSE chunk arrives. Both streaming handlers drop `_hash_rx` instead of awaiting it and calling `record_leaf`.
+- **Fix approach:** Clone `Arc<ProxyState>` into the spawned task and call `session::record_leaf` via the fields off that Arc. Then in each streaming branch:
+  ```rust
+  let (response, hash_rx) = stream_openai_passthrough(upstream).await;
+  let state = Arc::clone(&state);
+  tokio::spawn(async move {
+      if let Ok(resp_hash) = hash_rx.await {
+          session::record_leaf(
+              &state.session_store,
+              &state.session_db,
+              &store_key,
+              &req_arr,
+              &resp_hash,
+              provider,
+              lane,
+          ).await;
+      }
+  });
+  return Ok(response);
+  ```
+- **Impact on MCP:** None. MCP uses `mcp_proxy.rs` with completely separate attestation handlers — unaffected by this gap.
+- **Effort:** S (human: ~1h / CC: ~10min) — ProxyState field type change + two spawn blocks
+- **Priority:** P2 — affects audit completeness for any streaming Anthropic or GeneralLane deployment
+
+---
+
+## P2 — Unified proxy: body size cap on /v1/chat/completions (added 2026-05-21, /plan-ceo-review)
+
+- **What:** Apply `axum::extract::DefaultBodyLimit::max(4 * 1024 * 1024)` to `/v1/chat/completions` only. Do NOT apply to `/v1/messages` (Anthropic endpoint supports PDFs and images which can exceed 4MB). `/v1/messages` may optionally get a higher cap (e.g. 32MB) but not the same 4MB limit.
+- **Why:** ZK/FastLane data queries are JSON with table keys — never more than a few KB. The original P3 TODO was written for receipt_mode.rs handlers but misapplied to Anthropic passthrough. OOM risk for data queries is low now, but 4MB cap on `/v1/chat/completions` is safe and closes the gap.
+- **Context:** Updated from original P3 body size cap TODO (2026-05-19). Scope narrowed to data-query lane only based on outside voice finding that 4MB cap on /v1/messages breaks Anthropic multi-modal requests. Part of feat/architecure-optimization Phase 3b.
+- **Effort:** S (human: ~15 min / CC: ~5 min)
+- **Priority:** P2 — ships as part of Phase 3b in feat/architecure-optimization
+- **Depends on:** Phase 3b route additions
+
+---
+
+## P3 — Session module: lockless leaf recording via tokio channel (added 2026-05-21, /plan-ceo-review)
+
+- **What:** Replace `Arc<TokioMutex<Session>>` leaf recording with a channel-based single-writer task. `record_leaf()` sends `(req_hash, resp_hash, lane, provider)` to a `tokio::sync::mpsc::Sender`. A dedicated task owns the `Session` and serializes all leaf writes. Caller never acquires a mutex.
+- **Why:** The current double-mutex (outer store lock + inner session lock) creates contention at 100+ concurrent requests. Each request acquires both mutexes sequentially. At pilot scale this is fine; at production scale leaf recording becomes the hot path.
+- **Context:** Design doc explicitly deferred this. The API surface (`record_leaf` signature) stays identical — callers pass the same arguments, just to a channel instead of a lock. The sender is stored in the SessionStore alongside the session handle. Can be retrofitted without breaking existing callers.
+- **Effort:** M (human: ~3h / CC: ~30min)
+- **Priority:** P3 — revisit when proxy handles >100 concurrent requests or leaf recording appears in profiling
+- **Depends on:** Phase 4 of feat/architecure-optimization complete (session module stable)
+
+---
+
+## P3 — Session module: GET /receipt/stream — live SSE Merkle root feed (added 2026-05-21, /plan-ceo-review)
+
+- **What:** Add `GET /receipt/stream` SSE endpoint. Auditors subscribe and receive server-sent events as leaves are appended: `data: {"leaf_index": N, "leaf_hash": "...", "running_root": "..."}`. When the session closes, a final `data: {"event": "close", "merkle_root": "...", "signature": "..."}` event is sent.
+- **Why:** Completes the 10x audit dashboard vision. The session module (`src/proxy/session.rs`) built in Phase 1-4 is the foundation. Auditors can watch the tree grow live without polling `/receipt/status`.
+- **Context:** Identified as 12-month ideal during CEO review of feat/architecure-optimization. Requires a broadcast channel (e.g. `tokio::sync::broadcast`) on the Session struct to fan out leaf events to SSE subscribers. The session module's `record_leaf` fn needs to emit on this channel alongside the DB write.
+- **Effort:** L (human: ~1 day / CC: ~2h)
+- **Priority:** P3 — post v0.24.0; requires stable session module API
+- **Depends on:** v0.24.0 complete, session module stable
 
 ---
 

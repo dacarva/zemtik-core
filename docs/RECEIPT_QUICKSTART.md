@@ -2,7 +2,9 @@
 
 **What this document covers:** What a ZemtiK session receipt is, what it proves, how to route clients through the proxy, and how to verify a receipt.
 
-**Audience:** Data Protection Officers, privacy lawyers, compliance officers, and developers using Cursor or Windsurf — no deep technical knowledge required to read a receipt.
+**Audience:** Data Protection Officers, privacy lawyers, compliance officers, and developers using Cursor or Windsurf.
+
+> **v0.24.0 change:** Receipt mode is now always-on — every request through `zemtik proxy` generates a signed Merkle leaf automatically. `ZEMTIK_MODE=receipt` is no longer supported. See [Migration from v0.23](#migration-from-v023) below.
 
 ---
 
@@ -14,160 +16,184 @@ The receipt is sealed with a digital signature. If anyone modifies the receipt a
 
 ---
 
-## Cursor & Windsurf Developer Setup
+## Developer Setup (v0.24.0+)
 
-ZemtiK receipt mode intercepts both Anthropic (`/v1/messages`) and OpenAI (`/v1/chat/completions`) requests, so it works out-of-the-box with any AI coding assistant.
+Receipt recording is built into the standard proxy — no special mode is required.
 
-### Step 1 — Start the receipt proxy
+### Step 1 — Start the proxy
 
 ```bash
-ZEMTIK_MODE=receipt zemtik proxy
+zemtik proxy
 # Proxy listening on http://127.0.0.1:4000
+# Every request automatically generates a signed Merkle leaf
 ```
 
 ### Step 2 — Point your IDE at the proxy
 
 **Cursor:**
-`Settings → Features → OpenAI → Override Base URL` → `http://localhost:4000`
-
-The field is labelled "OpenAI base URL" but applies to any OpenAI-compatible endpoint. ZemtiK's proxy accepts both Claude and OpenAI request formats on the same port.
+1. Open **Settings → Models → Override Base URL**
+2. Set to `http://127.0.0.1:4000`
+3. Click **Verify** — Cursor will use the proxy for all AI requests
 
 **Windsurf:**
-`Settings → AI Provider → Base URL` → `http://localhost:4000`
+1. Open **Settings → Windsurf Settings → AI Providers**
+2. Set OpenAI Base URL to `http://127.0.0.1:4000`
 
-**Claude Desktop:**
-Run `zemtik receipt setup` (macOS) to install a LaunchAgent that sets `ANTHROPIC_BASE_URL=http://localhost:4000` at login.
+---
 
-### Step 3 — Confirm calls are being recorded
+## Viewing receipt status
+
+While the proxy is running, check the current session:
 
 ```bash
 curl http://localhost:4000/receipt/status
 ```
 
-Example response after a few API calls:
-
+Example response (active session):
 ```json
 {
-  "session_id": "4a7f2c1d-...",
-  "started_at": "2026-05-19T14:00:00Z",
-  "leaves": 5,
-  "anthropic_leaves": 3,
-  "openai_leaves": 2,
-  "status": "active"
+  "status": "active",
+  "session_id": "550e8400-e29b-41d4-a716-446655440000",
+  "leaves": 12,
+  "anthropic_leaves": 7,
+  "openai_leaves": 5,
+  "started_at": "2026-05-21T14:00:00Z",
+  "proxy_uptime_secs": 3600
 }
 ```
 
-`anthropic_leaves` counts Claude Desktop and Claude-model requests; `openai_leaves` counts Cursor, Windsurf, and GPT-model requests. Both providers share the same Merkle tree and the same signed receipt.
+Status values:
+- `"none"` — proxy just started, no session yet
+- `"waiting"` — session open, 0 leaves recorded yet  
+- `"active"` — session open with ≥1 leaf
 
 ---
 
-## What this receipt PROVES
+## Listing and verifying receipts
 
-- **Which requests happened.** The Merkle tree root covers every recorded call. Add, remove, or reorder any call and the root changes.
-- **When the session ran.** Start time and end time are part of the signed receipt.
-- **How many API calls were made.** The leaf count is signed and tamper-evident.
-- **That the ZemtiK proxy was running.** Only the proxy could have created this receipt, because only it saw the raw API traffic.
+Sessions are closed and signed when they expire (idle >30 min or age >4 h) or when the proxy shuts down.
 
----
+### List recent sessions
 
-## What this receipt does NOT prove
+```bash
+zemtik receipt list
+zemtik receipt list --limit 20
+```
 
-**Read this section carefully before presenting a receipt to regulators or ethics committees.**
+Output:
+```text
+Session ID                              Closed At                   Leaves    Anthropic    OpenAI
+----------------------------------------------------------------------------------------------------
+550e8400-e29b-41d4-a716-446655440000    2026-05-21T18:32:10+00:00       12            7         5
+...
+```
 
-- ❌ **Does NOT prove PII was absent from requests.** The receipt hashes the full request body — it does not inspect or certify the contents. If a user sent client names, case numbers, or personal data to Claude, those facts appear in the request body that was hashed — but the hash itself tells you nothing about what was inside.
+### Verify a session
 
-- ❌ **Does NOT prove data stayed on the machine.** The proxy forwards requests to Anthropic's API. The receipt proves the proxy saw and logged each request. It does not prevent Anthropic from receiving the data.
+```bash
+zemtik receipt verify 550e8400-e29b-41d4-a716-446655440000
+```
 
-- ❌ **Does NOT prove requests were authorized.** The receipt records what happened, not whether it was permitted under your data governance policy.
+**On success:**
+```text
+VERIFIED: 12 leaves, root 0x3d4a7b2e..., signed by key 0xf8c1d23a...
+  session_id:       550e8400-e29b-41d4-a716-446655440000
+  started_at:       2026-05-21T14:00:00Z
+  closed_at:        2026-05-21T18:32:10Z
+  leaf_count:       12
+  anthropic_leaves: 7
+  openai_leaves:    5
+  merkle_root:      3d4a7b2e...
+```
 
-- ❌ **Trust model: honest operator + key custody.** The signing key lives on the machine running the ZemtiK proxy. A dishonest operator with physical access to that machine could in theory generate fraudulent receipts. This is the same trust model as a corporate VPN log or an on-premises SIEM. For higher assurance, ZK proof mode (v1 roadmap) replaces operator trust with cryptographic proof.
+**On failure:**
+```text
+ERROR: Signature invalid: Merkle root has been tampered. Expected signed root does not match computed root.
+```
 
----
-
-## Understanding the receipt fields
-
-| Field | What it means |
-|---|---|
-| `session_id` | Unique identifier for this work session |
-| `started_at` | When the first API call in this session was recorded |
-| `closed_at` | When the session was sealed (after 30 minutes of inactivity or 4-hour cap) |
-| `leaf_count` | Number of API calls recorded |
-| `merkle_root` | SHA-256 Merkle tree root over all call hashes. Any modification invalidates this value. |
-| `signature` | Ed25519 digital signature. **v0.21.0+ payload:** `merkle_root (32 bytes) \|\| session_id (UTF-8) \|\| leaf_count (u64 LE) \|\| "anthropic:" \|\| anthropic_count (u64 LE) \|\| "openai:" \|\| openai_count (u64 LE)`. Pre-v0.21.0 receipts used the shorter format `merkle_root \|\| session_id \|\| leaf_count`. Verify with `signing_key_id`. |
-| `signing_key_id` | Fingerprint (SHA-256) of the public key that signed this receipt |
-| `signing_key_host` | Hostname of the machine that generated the signing key |
-| `signing_key_generated_at` | When the signing key was first created |
-| `injection_risk_score` | Not evaluated in v0. See ZK upgrade roadmap. |
-| `receipt_label` | Version label. "Audit Receipt v0 — Merkle hash" means this is hash-only (no ZK proof). |
-
-Each `leaf` in the receipt represents one API call:
-
-| Field | What it means |
-|---|---|
-| `leaf_hash` | SHA-256(0x00 \|\| req_hash \|\| resp_hash) — the RFC6962 leaf commitment |
-| `req_hash` | SHA-256 of the full request body sent to the LLM |
-| `resp_hash` | SHA-256 of the full response body received from the LLM |
-| `created_at` | Timestamp of this specific API call |
-| `provider` | Which upstream handled this call: `anthropic` (Claude Desktop, /v1/messages) or `openai` (Cursor, Windsurf, /v1/chat/completions) |
+Exit code 0 = verified, exit code 1 = failed.
 
 ---
 
-## How to verify the signature {#verify}
+## Latest receipt via HTTP
 
-Prerequisites: `openssl` command-line tool (pre-installed on macOS and most Linux).
+```bash
+curl http://localhost:4000/receipt/latest
+```
 
-1. Extract the public key from the running ZemtiK proxy:
-   ```bash
-   curl http://localhost:4000/public-key
-   ```
-   This returns the Ed25519 public key in hex.
+Returns the most recently closed session:
+```json
+{
+  "session_id": "550e8400-e29b-41d4-a716-446655440000",
+  "merkle_root": "3d4a7b2e...",
+  "signature": "ed25519:f1a2b3...",
+  "leaf_count": 12,
+  "anthropic_count": 7,
+  "openai_count": 5,
+  "signed_at": "2026-05-21T18:32:10Z",
+  "signing_key_id": "sha256:f8c1d23a..."
+}
+```
 
-2. Convert to PEM format (for use with openssl):
-   ```bash
-   echo "302a300506032b6570032100$(curl -s http://localhost:4000/public-key | jq -r .ed25519_pub_hex)" | xxd -r -p | openssl pkey -pubin -inform DER
-   ```
-   The 12-byte DER prefix `302a300506032b6570032100` identifies this as an Ed25519 SubjectPublicKeyInfo structure.
-
-3. Verify the signature:
-   The `signature` field in the receipt is `Ed25519Sign(signing_key, payload)` where the canonical payload is:
-   ```
-   merkle_root       (32 bytes, raw)
-   || session_id     (UTF-8 bytes, variable length)
-   || leaf_count     (8 bytes, little-endian u64)
-   || "anthropic:"   (9 bytes, ASCII literal)
-   || anthropic_count (8 bytes, little-endian u64)
-   || "openai:"      (7 bytes, ASCII literal)
-   || openai_count   (8 bytes, little-endian u64)
-   ```
-   `anthropic_count` and `openai_count` are the number of leaves from each provider. They can be derived by counting leaf entries with `"provider": "anthropic"` and `"provider": "openai"` in the receipt JSON.
-
-   To verify, construct the payload from the receipt fields in that order, then verify the `signature` against it using the public key identified by `signing_key_id`.
-
-   **Note:** Receipts generated before v0.21.0 used the shorter payload format `merkle_root || session_id || leaf_count` and will not verify against this extended format. The `receipt_label` field identifies v0 receipts from both eras.
-
-   To confirm the key identity: `signing_key_id` in the receipt is `SHA-256(raw_verifying_key_bytes)`.
-   Compare it against `SHA-256` of the 32-byte raw key (not the DER-wrapped form).
-
-   **Recommended:** use `zemtik verify --receipt <path_to_receipt.json>` (v1 roadmap — automates the above).
+Returns 404 if no session has been closed yet.
 
 ---
 
-## ZK upgrade roadmap
+## Public key
 
-Receipt v0 (this version) uses SHA-256 Merkle trees + Ed25519 signatures. Trust model: honest operator + key custody.
+The signing key is derived from your installation's `~/.zemtik/keys/bank_sk` via HKDF-SHA256. Retrieve the verifying key:
 
-Receipt v1 (roadmap) will add ZK proofs: the proxy will generate a zero-knowledge proof that the Merkle root was computed correctly from real API traffic, without revealing the request contents. This removes the honest-operator assumption.
-
-Receipt v2 (roadmap) will anchor Merkle roots to a public blockchain for regulatory-grade tamper evidence.
-
-Current version: Audit Receipt v0 — Merkle hash. ZK proof upgrade documented here.
+```bash
+curl http://localhost:4000/public-key
+```
 
 ---
 
-## Quick reference: what to tell the ethics committee
+## What the signature proves
 
-**What ZemtiK provides:** A cryptographic log that Claude Desktop made N API calls during this session, sealed with a digital signature that detects tampering.
+For each signed receipt, the Ed25519 signature covers:
 
-**What ZemtiK does not provide:** Proof that no personal data was sent to Claude. For that, use ZemtiK's PII anonymizer module (separate feature).
+```text
+merkle_root (32 bytes)
+|| session_id (UUID, UTF-8)
+|| leaf_count (u64 little-endian)
+|| "anthropic:" (10 bytes)
+|| anthropic_count (u64 little-endian)
+|| "openai:" (7 bytes)
+|| openai_count (u64 little-endian)
+```
 
-**Analogy:** A ZemtiK receipt is like a notarized shipping manifest — it proves packages were shipped and when, but does not certify what was inside them.
+Each leaf is computed as:
+```text
+SHA-256(0x00 || req_hash || resp_hash)
+```
+
+where `req_hash` and `resp_hash` are SHA-256 hashes of the request and response bodies respectively (RFC6962 leaf prefix).
+
+---
+
+## Migration from v0.23
+
+| Old command | New command |
+|-------------|-------------|
+| `ZEMTIK_MODE=receipt zemtik proxy` | `zemtik proxy` |
+| `zemtik receipt show --session last` | `zemtik receipt list` then `zemtik receipt verify <id>` |
+| `zemtik receipt setup` | Not needed — proxy runs normally |
+| `zemtik status` | `curl http://localhost:4000/receipt/status` |
+
+**Environment variable changes:**
+- `ZEMTIK_MODE=receipt` → removed. Use `ZEMTIK_MODE=standard` (default) or omit entirely.
+- `ZEMTIK_SESSION_RECEIPTS_DB_PATH` → removed. Session receipts are now stored in `receipts.db` (same file as ZK receipts), in the `session_receipts` and `session_leaves` tables.
+
+**DB location:** `~/.zemtik/receipts.db` (v11 migration adds `session_receipts` and `session_leaves` tables).
+
+---
+
+## Failure messages
+
+| Message | Cause |
+|---------|-------|
+| `Session <id> not found in receipts.db` | Session ID does not exist in the DB |
+| `Leaf index gap: expected index N, found M` | A leaf was dropped (e.g. SSE stream error) |
+| `Signature invalid: Merkle root has been tampered` | Root or leaf data was modified after signing |
+| `Provider count mismatch: anthropic(A) + openai(B) = C, expected leaf_count=D` | Per-provider counts don't sum to total |

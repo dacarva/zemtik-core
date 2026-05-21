@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::anonymizer::Vault;
 use crate::types::{EngineResult, FastLaneResult, IntentResult};
 use crate::{db, engine_fast, evidence, receipts};
-use super::super::state::ProxyState;
+use super::super::{session, state::ProxyState};
 use super::super::ProxyError;
 use super::zemtik_evidence_envelope;
 
@@ -266,6 +266,14 @@ pub(in crate::proxy) async fn handle_fast_lane(
         total_start.elapsed().as_secs_f64() * 1000.0,
     );
 
+    // Merkle session: always use __global__ so /receipt/status and /receipt/latest
+    // reflect all requests. Per-client keying (multi-tenant) is deferred.
+    let store_key = "__global__";
+    let req_hash_bytes: [u8; 32] = hex::decode(&request_hash)
+        .unwrap_or_default()
+        .try_into()
+        .unwrap_or([0u8; 32]);
+
     build_fast_lane_response(
         &mut body,
         payload,
@@ -276,6 +284,8 @@ pub(in crate::proxy) async fn handle_fast_lane(
         &ev,
         &vault,
         &anon_meta,
+        store_key,
+        &req_hash_bytes,
     )
     .await
 }
@@ -292,6 +302,8 @@ pub(in crate::proxy) async fn build_fast_lane_response(
     ev: &crate::types::EvidencePack,
     vault: &Option<Vault>,
     anon_meta: &Option<crate::anonymizer::AuditMeta>,
+    store_key: &str,
+    req_hash: &[u8; 32],
 ) -> Result<Response, ProxyError> {
     let message = format!(
         "Here is a cryptographically attested financial summary:\n\n{}",
@@ -316,6 +328,26 @@ pub(in crate::proxy) async fn build_fast_lane_response(
         .await
         .context("forward FastLane request to LLM backend")
         .map_err(ProxyError::Internal)?;
+
+    // Record Merkle leaf for this FastLane request.
+    {
+        let resp_bytes = serde_json::to_vec(&resp_body).unwrap_or_default();
+        let resp_hash: [u8; 32] = Sha256::digest(&resp_bytes).into();
+        let provider = match state.config.llm_provider.as_str() {
+            "anthropic" => "anthropic",
+            "gemini" => "gemini",
+            _ => "openai",
+        };
+        session::record_leaf(
+            &state.session_store,
+            &state.session_db,
+            store_key,
+            req_hash,
+            &resp_hash,
+            provider,
+            "fast",
+        ).await;
+    }
 
     // Strip _zemtik_resolved_model from resp_body; inject into zemtik_meta after it exists (D7).
     // zemtik_meta is created later via entry().or_insert_with(), so save the value now.

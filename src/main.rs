@@ -1,4 +1,4 @@
-use zemtik::{audit, bundle, config, db, keys, mcp_proxy, openai, prover, proxy, receipt_mode, receipts, types, verify};
+use zemtik::{audit, bundle, config, db, keys, mcp_proxy, openai, prover, proxy, receipts, types, verify};
 use zemtik::config::AggFn;
 
 use std::path::PathBuf;
@@ -57,28 +57,37 @@ enum Commands {
         #[arg(long)]
         id: Option<String>,
     },
-    /// Manage HTTP proxy session receipts
+    /// Manage Merkle session receipts
     Receipt {
         #[command(subcommand)]
         action: ReceiptAction,
     },
-    /// Show ZemtiK proxy status
-    Status,
 }
 
 #[derive(Subcommand)]
 enum ReceiptAction {
-    /// Configure Claude Desktop to use ZemtiK proxy (macOS)
-    Setup {
-        /// Print what would be done without doing it
-        #[arg(long)]
-        dry_run: bool,
+    /// Verify a closed session receipt (Ed25519 + Merkle root check)
+    Verify {
+        /// Session UUID to verify
+        session_id: String,
     },
-    /// Show a session receipt
+    /// List recent closed session receipts
+    List {
+        /// Maximum number of records to show (default: 10)
+        #[arg(long, default_value = "10")]
+        limit: usize,
+    },
+    /// [RETIRED] Use `zemtik receipt verify` instead
     Show {
-        /// Session to show: "last" (default)
+        /// Session to show: "last" (default) — argument ignored; command retired
         #[arg(long, default_value = "last")]
         session: String,
+    },
+    /// [RETIRED] Receipts are now built into the standard proxy — no setup required
+    Setup {
+        /// Print what would be done without doing it — argument ignored; command retired
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -102,30 +111,41 @@ async fn main() -> anyhow::Result<()> {
             Some(Commands::McpServe) => Command::Pipeline,
             Some(Commands::ListMcp { .. }) => Command::Pipeline,
             Some(Commands::Receipt { .. }) => Command::Pipeline,
-            Some(Commands::Status) => Command::Pipeline,
             None => Command::Pipeline,
         },
     };
 
     let app_config = config::AppConfig::load(&config_cli)?;
 
-    // Receipt and Status commands — handled before the proxy/pipeline dispatch
-    match &cli.command {
-        Some(Commands::Receipt { action }) => match action {
-            ReceiptAction::Setup { dry_run } => return receipt_mode::run_receipt_setup(*dry_run),
-            ReceiptAction::Show { session } => return receipt_mode::run_receipt_show(app_config, session),
-        },
-        Some(Commands::Status) => return receipt_mode::run_status(app_config),
-        _ => {}
+    // Receipt commands — handled before the proxy/pipeline dispatch
+    if let Some(Commands::Receipt { action }) = &cli.command {
+        match action {
+            ReceiptAction::Verify { session_id } => return run_receipt_verify(app_config, session_id),
+            ReceiptAction::List { limit } => return run_receipt_list(app_config, *limit),
+            ReceiptAction::Show { .. } => {
+                eprintln!(
+                    "Error: `zemtik receipt show` was retired in v0.24.0.\n\
+                     \n\
+                     Use:\n\
+                     \x20 zemtik receipt verify <session_id>   # verify a closed session\n\
+                     \x20 zemtik receipt list                  # list recent sessions"
+                );
+                std::process::exit(1);
+            }
+            ReceiptAction::Setup { .. } => {
+                eprintln!(
+                    "Error: `zemtik receipt setup` was retired in v0.24.0.\n\
+                     \n\
+                     Merkle receipts are now built into the standard proxy — no setup required.\n\
+                     Start the proxy normally: zemtik proxy"
+                );
+                std::process::exit(1);
+            }
+        }
     }
 
     match &config_cli.command {
         Command::Proxy => {
-            // Receipt mode: bypass standard proxy, use receipt proxy instead
-            if app_config.mode == zemtik::config::ZemtikMode::Receipt {
-                return receipt_mode::run_receipt_proxy(app_config).await;
-            }
-
             // ZEMTIK_VALIDATE_ONLY=1: run startup validation, print results, exit.
             // Enables pre-demo validation without starting the server:
             //   docker compose run --rm zemtik-proxy env ZEMTIK_VALIDATE_ONLY=1
@@ -515,6 +535,199 @@ async fn main() -> anyhow::Result<()> {
     println!("\n  Audit record: {}", audit_path.display());
     println!("══════════════════════════════════════════════════════\n");
 
+    Ok(())
+}
+
+/// `zemtik receipt verify <session_id>` — verify a closed Merkle session receipt.
+fn run_receipt_verify(config: config::AppConfig, session_id: &str) -> anyhow::Result<()> {
+    use ed25519_dalek::Verifier as _;
+    use zemtik::merkle::{merkle_root, session_leaf};
+
+    let conn = receipts::open_receipts_db(&config.receipts_db_path)
+        .context("open receipts DB")?;
+
+    // 1. Load receipt from DB
+    let receipt = zemtik::session_cli::get_session_receipt_by_id(&conn, session_id)
+        .context("query session_receipts")?;
+    let receipt = match receipt {
+        Some(r) => r,
+        None => {
+            eprintln!(
+                "ERROR: Session {} not found in receipts.db ({})",
+                session_id,
+                config.receipts_db_path.display()
+            );
+            std::process::exit(1);
+        }
+    };
+
+    // 2. Provider count sanity check
+    let sum = receipt.anthropic_count + receipt.openai_count;
+    if sum != receipt.leaf_count {
+        eprintln!(
+            "ERROR: Provider count mismatch: anthropic({}) + openai({}) = {}, expected leaf_count={}",
+            receipt.anthropic_count, receipt.openai_count, sum, receipt.leaf_count
+        );
+        std::process::exit(1);
+    }
+
+    // 3. Load leaves and validate contiguous leaf_index
+    let leaves = zemtik::session_cli::get_session_leaves(&conn, session_id)
+        .context("query session_leaves")?;
+
+    if leaves.len() as u64 != receipt.leaf_count {
+        eprintln!(
+            "ERROR: leaf count mismatch — DB has {} leaves, receipt claims {}",
+            leaves.len(),
+            receipt.leaf_count
+        );
+        std::process::exit(1);
+    }
+
+    let mut leaf_hashes: Vec<[u8; 32]> = Vec::with_capacity(leaves.len());
+    for (expected_idx, (leaf_index, leaf_hash_hex, req_hash_hex, resp_hash_hex, _provider, _lane)) in leaves.iter().enumerate() {
+        if *leaf_index != expected_idx as u64 {
+            eprintln!(
+                "ERROR: Leaf index gap: expected index {}, found {}.\n\
+                 Dropped SSE leaf is expected behavior — document in audit log if needed.",
+                expected_idx, leaf_index
+            );
+            std::process::exit(1);
+        }
+        // Recompute leaf hash from req/resp
+        let req_bytes = hex::decode(req_hash_hex).context("decode req_hash hex")?;
+        let resp_bytes = hex::decode(resp_hash_hex).context("decode resp_hash hex")?;
+        let req_arr: [u8; 32] = req_bytes.as_slice().try_into()
+            .map_err(|_| anyhow::anyhow!("req_hash wrong length: {}", req_hash_hex))?;
+        let resp_arr: [u8; 32] = resp_bytes.as_slice().try_into()
+            .map_err(|_| anyhow::anyhow!("resp_hash wrong length: {}", resp_hash_hex))?;
+        let computed_leaf = session_leaf(&req_arr, &resp_arr);
+        let stored_leaf_bytes = hex::decode(leaf_hash_hex).context("decode leaf_hash hex")?;
+        let stored_leaf_arr: [u8; 32] = stored_leaf_bytes.as_slice().try_into()
+            .map_err(|_| anyhow::anyhow!("leaf_hash wrong length"))?;
+        if computed_leaf != stored_leaf_arr {
+            eprintln!(
+                "ERROR: Leaf tampered at index {}: stored leaf hash does not match \
+                 hash recomputed from stored req_hash+resp_hash.",
+                expected_idx
+            );
+            std::process::exit(1);
+        }
+        leaf_hashes.push(computed_leaf);
+    }
+
+    // 4. Recompute Merkle root
+    let computed_root = merkle_root(&leaf_hashes);
+    let computed_root_hex = hex::encode(computed_root);
+    let stored_root_bytes = hex::decode(&receipt.merkle_root).context("decode merkle_root hex")?;
+    let stored_root_arr: [u8; 32] = stored_root_bytes.as_slice().try_into()
+        .map_err(|_| anyhow::anyhow!("merkle_root wrong length"))?;
+    if computed_root != stored_root_arr {
+        eprintln!(
+            "ERROR: Merkle root tampered: stored root does not match \
+             root recomputed from {} leaves.\n\
+             Stored:   {}\n\
+             Computed: {}",
+            leaf_hashes.len(), receipt.merkle_root, computed_root_hex
+        );
+        std::process::exit(1);
+    }
+
+    // 5. Load signing key and verify Ed25519 signature
+    let verifying_key = {
+        let (sk, key_id, _host, _gen_at) = keys::load_signing_key_context(&config.keys_dir)
+            .context("load signing key for verification")?;
+        // Verify the loaded key matches the key_id recorded in the receipt.
+        // A replaced/rotated key would produce a different key_id and must fail here.
+        if key_id != receipt.signing_key_id {
+            eprintln!(
+                "ERROR: Signing key mismatch.\n\
+                 Receipt was signed by key: {}\n\
+                 Loaded key has ID:         {}\n\
+                 The receipt cannot be verified with the current key. \
+                 If the key was rotated, restore the original bank_sk.",
+                receipt.signing_key_id, key_id
+            );
+            std::process::exit(1);
+        }
+        sk.verifying_key()
+    };
+
+    // Reconstruct canonical signature payload (v0.21 format)
+    let mut sig_payload = Vec::new();
+    sig_payload.extend_from_slice(&computed_root);
+    sig_payload.extend_from_slice(session_id.as_bytes());
+    sig_payload.extend_from_slice(&receipt.leaf_count.to_le_bytes());
+    sig_payload.extend_from_slice(b"anthropic:");
+    sig_payload.extend_from_slice(&receipt.anthropic_count.to_le_bytes());
+    sig_payload.extend_from_slice(b"openai:");
+    sig_payload.extend_from_slice(&receipt.openai_count.to_le_bytes());
+
+    let sig_bytes = hex::decode(&receipt.signature).context("decode signature hex")?;
+    let sig_arr: [u8; 64] = sig_bytes.as_slice().try_into()
+        .map_err(|_| anyhow::anyhow!("signature wrong length: {} bytes", sig_bytes.len()))?;
+    let signature = ed25519_dalek::Signature::from_bytes(&sig_arr);
+
+    match verifying_key.verify(&sig_payload, &signature) {
+        Ok(()) => {
+            println!(
+                "VERIFIED: {} leaves, root 0x{}..., signed by key 0x{}...",
+                receipt.leaf_count,
+                &computed_root_hex[..16],
+                &receipt.signing_key_id[..16.min(receipt.signing_key_id.len())]
+            );
+            println!("  session_id:       {}", session_id);
+            println!("  started_at:       {}", receipt.started_at);
+            println!("  closed_at:        {}", receipt.closed_at);
+            println!("  leaf_count:       {}", receipt.leaf_count);
+            println!("  anthropic_leaves: {}", receipt.anthropic_count);
+            println!("  openai_leaves:    {}", receipt.openai_count);
+            println!("  merkle_root:      {}", computed_root_hex);
+            Ok(())
+        }
+        Err(_) => {
+            eprintln!(
+                "ERROR: Signature invalid: Ed25519 verification failed. \
+                 The receipt may have been tampered with or was signed by a different key.\n\
+                 Receipt claims signing_key_id: {}",
+                receipt.signing_key_id
+            );
+            std::process::exit(1);
+        }
+    }
+}
+
+/// `zemtik receipt list` — list recent closed session receipts.
+fn run_receipt_list(config: config::AppConfig, limit: usize) -> anyhow::Result<()> {
+    let conn = receipts::open_receipts_db(&config.receipts_db_path)
+        .context("open receipts DB")?;
+
+    let rows = zemtik::session_cli::list_session_receipts(&conn, limit)
+        .context("list session receipts")?;
+
+    if rows.is_empty() {
+        println!("No closed session receipts found. Run `zemtik proxy` and make some API calls.");
+        return Ok(());
+    }
+
+    println!(
+        "{:<38}  {:<25}  {:>6}  {:>10}  {:>10}",
+        "Session ID", "Closed At", "Leaves", "Anthropic", "OpenAI"
+    );
+    println!("{}", "-".repeat(100));
+
+    for r in &rows {
+        println!(
+            "{:<38}  {:<25}  {:>6}  {:>10}  {:>10}",
+            r.session_id,
+            r.closed_at,
+            r.leaf_count,
+            r.anthropic_count,
+            r.openai_count,
+        );
+    }
+    println!("\n{} session(s) shown (limit: {}).", rows.len(), limit);
+    println!("Verify: zemtik receipt verify <session_id>");
     Ok(())
 }
 

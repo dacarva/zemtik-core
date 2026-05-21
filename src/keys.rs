@@ -9,7 +9,7 @@ use babyjubjub_rs::PrivateKey;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use hkdf::Hkdf;
 use rand::Rng;
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 
 /// Derive an ed25519 manifest-signing keypair from `bank_sk` seed bytes via HKDF-SHA256.
 ///
@@ -29,6 +29,36 @@ pub fn derive_manifest_signing_keypair(seed: &[u8; 32]) -> anyhow::Result<(Signi
     let signing_key = SigningKey::from_bytes(&okm);
     let verifying_key = signing_key.verifying_key();
     Ok((signing_key, verifying_key))
+}
+
+/// Load the bank signing key from `keys_dir` and derive the ed25519 session signing keypair.
+/// Returns: (SigningKey, key_id_hex, signing_host, generated_at_rfc3339).
+///
+/// Used by both proxy/mod.rs (session recording) and receipt_mode.rs (receipt proxy).
+/// Extracted to avoid the DRY violation where both previously contained identical logic.
+pub fn load_signing_key_context(keys_dir: &Path) -> anyhow::Result<(ed25519_dalek::SigningKey, String, String, String)> {
+    let bank_key = load_or_generate_key(keys_dir)
+        .context("load or generate bank signing key")?;
+    let seed_vec: Vec<u8> = bank_key.key.to_vec();
+    let seed: [u8; 32] = seed_vec.as_slice().try_into()
+        .context("bank_sk must be exactly 32 bytes")?;
+    let (signing_key, verifying_key) = derive_manifest_signing_keypair(&seed)
+        .context("derive manifest signing keypair")?;
+    let key_id = hex::encode(Sha256::digest(verifying_key.as_bytes()));
+    let host = std::process::Command::new("hostname")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .unwrap_or_else(|_| "unknown".to_owned());
+    let key_path = keys_dir.join("bank_sk");
+    let generated_at = std::fs::metadata(&key_path)
+        .and_then(|m| m.modified())
+        .map(|t| {
+            use chrono::{DateTime, Utc};
+            let dt: DateTime<Utc> = t.into();
+            dt.to_rfc3339()
+        })
+        .unwrap_or_else(|_| chrono::Utc::now().to_rfc3339());
+    Ok((signing_key, key_id, host, generated_at))
 }
 
 /// Load the bank's signing key from `keys_dir/bank_sk`, or generate and persist

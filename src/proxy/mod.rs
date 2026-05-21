@@ -41,12 +41,19 @@ use lanes::general::handle_general_lane;
 mod ui;
 
 mod handlers;
-use handlers::{handle_verify, handle_receipts_list, handle_models, handle_health, handle_passthrough, handle_public_key, handle_anonymize_preview};
+use handlers::{handle_verify, handle_receipts_list, handle_models, handle_health, handle_passthrough, handle_public_key, handle_anonymize_preview, handle_messages};
+
+pub(crate) mod session;
 
 /// Build the Axum router with all state wired up. Extracted from `run_proxy()` so
 /// integration tests can spin up a server on an ephemeral port without binding to a
 /// real address or requiring nargo/bb on PATH.
 pub async fn build_proxy_router(config: AppConfig) -> anyhow::Result<Router> {
+    let (router, _state) = build_proxy_router_with_state(config).await?;
+    Ok(router)
+}
+
+async fn build_proxy_router_with_state(config: AppConfig) -> anyhow::Result<(Router, Arc<ProxyState>)> {
     // Fail fast: schema_config.json is required for proxy mode routing.
     if config.schema_config.is_none() {
         anyhow::bail!(
@@ -266,6 +273,21 @@ pub async fn build_proxy_router(config: AppConfig) -> anyhow::Result<Router> {
         ProviderRegistry::build(&config, http_client)?
     };
 
+    // Load session signing key context (DRY: uses shared keys::load_signing_key_context).
+    let (session_signing_key, session_signing_key_id, session_signing_key_host, session_signing_key_generated_at) =
+        keys::load_signing_key_context(&config.keys_dir)
+            .context("load session signing key context")?;
+
+    // Open a second connection to the same receipts.db for session leaf/receipt writes.
+    // SQLite allows multiple connections; the v11 migration has already created the tables.
+    // Enable WAL mode so concurrent writes (expiry task + request handlers) don't
+    // return SQLITE_BUSY, which would cause silent leaf drops.
+    let session_db_conn = receipts::open_receipts_db(&config.receipts_db_path)
+        .context("open session DB connection")?;
+    session_db_conn
+        .execute_batch("PRAGMA journal_mode=WAL;")
+        .context("enable WAL mode on session DB")?;
+
     let state = Arc::new(ProxyState {
         http_client: reqwest::Client::new(),
         pipeline_locks,
@@ -303,6 +325,13 @@ pub async fn build_proxy_router(config: AppConfig) -> anyhow::Result<Router> {
         } else {
             None
         },
+        session_store: session::new_session_store(),
+        session_db: std::sync::Mutex::new(session_db_conn),
+        session_signing_key,
+        session_signing_key_id,
+        session_signing_key_host,
+        session_signing_key_generated_at,
+        proxy_started_at: std::time::Instant::now(),
     });
 
     // Spawn background vault TTL eviction task (runs every 60s, evicts entries > TTL).
@@ -354,6 +383,7 @@ pub async fn build_proxy_router(config: AppConfig) -> anyhow::Result<Router> {
         axum::http::HeaderName::from_static("x-zemtik-receipt-id"),
         axum::http::HeaderName::from_static("x-zemtik-bundle-id"),
         axum::http::HeaderName::from_static("x-zemtik-verify-url"),
+        axum::http::HeaderName::from_static("x-zemtik-leaf-index"),
     ];
     let cors = if config.cors_origins.iter().any(|o| o == "*") {
         CorsLayer::new()
@@ -374,15 +404,60 @@ pub async fn build_proxy_router(config: AppConfig) -> anyhow::Result<Router> {
             .expose_headers(exposed_headers)
     };
 
+    // Spawn background session expiry task (60s tick).
+    {
+        let state_clone = Arc::clone(&state);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                // Collect (key, Arc) pairs while holding the map lock, then
+                // release the map lock before calling try_lock on each inner
+                // session — avoids holding both locks simultaneously.
+                let candidates: Vec<(String, _)> = {
+                    let map = state_clone.session_store.lock().await;
+                    map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+                };
+                let expired_keys: Vec<String> = candidates
+                    .into_iter()
+                    .filter_map(|(k, sess_arc)| {
+                        if let Ok(sess) = sess_arc.try_lock() {
+                            if sess.idle_duration() >= session::IDLE_TIMEOUT || sess.age() >= session::MAX_AGE {
+                                Some(k)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                for key in expired_keys {
+                    session::close_and_sign(
+                        &state_clone.session_store,
+                        &state_clone.session_db,
+                        &key,
+                        &state_clone.session_signing_key,
+                        &state_clone.session_signing_key_id,
+                        &state_clone.session_signing_key_host,
+                        &state_clone.session_signing_key_generated_at,
+                    ).await;
+                }
+            }
+        });
+    }
+
     let app = match config.mode {
         ZemtikMode::Standard => Router::new()
             .route("/health", get(handle_health))
             .route("/public-key", get(handle_public_key))
             .route("/v1/chat/completions", post(handle_chat_completions))
+            .route("/v1/messages", post(handle_messages))
             .route("/v1/models", get(handle_models))
             .route("/v1/anonymize/preview", post(handle_anonymize_preview))
             .route("/receipts", get(handle_receipts_list))
             .route("/verify/{id}", get(handle_verify))
+            .route("/receipt/status", get(session::handle_receipt_status))
+            .route("/receipt/latest", get(session::handle_receipt_latest))
             .route("/{*path}", any(handle_passthrough)),
         ZemtikMode::Tunnel => Router::new()
             .route("/health", get(handle_health))
@@ -395,19 +470,13 @@ pub async fn build_proxy_router(config: AppConfig) -> anyhow::Result<Router> {
             .route("/tunnel/summary", get(crate::tunnel::handle_summary))
             .route("/receipts", get(handle_receipts_list))
             .route("/verify/{id}", get(handle_verify))
+            .route("/receipt/status", get(session::handle_receipt_status))
+            .route("/receipt/latest", get(session::handle_receipt_latest))
             .route("/{*path}", any(crate::tunnel::handle_tunnel_passthrough)),
-        // Receipt mode uses a separate proxy (run_receipt_proxy) — this function
-        // should never be called with Receipt mode. Return an explicit error
-        // instead of panicking so callers get a recoverable failure.
-        ZemtikMode::Receipt => {
-            return Err(anyhow::anyhow!(
-                "build_proxy_router is unavailable in ZEMTIK_MODE=receipt — use receipt_mode::run_receipt_proxy"
-            ));
-        }
     };
-    let app = app.layer(cors).with_state(state);
+    let app = app.layer(cors).with_state(Arc::clone(&state));
 
-    Ok(app)
+    Ok((app, state))
 }
 
 /// Entry point for proxy mode. Starts Axum on the configured port.
@@ -428,7 +497,7 @@ pub async fn run_proxy(config: AppConfig) -> anyhow::Result<()> {
         );
     }
 
-    let app = build_proxy_router(config).await?;
+    let (app, state) = build_proxy_router_with_state(config).await?;
     let listener = tokio::net::TcpListener::bind(&addr).await?;
 
     println!("╔══════════════════════════════════════════════════╗");
@@ -461,7 +530,54 @@ pub async fn run_proxy(config: AppConfig) -> anyhow::Result<()> {
         println!();
     }
 
-    axum::serve(listener, app).await?;
+    // Serve until SIGINT (Ctrl+C) or SIGTERM (docker stop / systemd).
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            #[cfg(unix)]
+            {
+                use tokio::signal::unix::{signal, SignalKind};
+                let mut sigterm = signal(SignalKind::terminate()).ok();
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = async {
+                        if let Some(ref mut s) = sigterm {
+                            s.recv().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {}
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                tokio::signal::ctrl_c().await.ok();
+            }
+        })
+        .await?;
+
+    // Drain all active sessions (5s budget).
+    eprintln!("[PROXY] Draining active sessions before shutdown...");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        async {
+            let keys: Vec<String> = {
+                let map = state.session_store.lock().await;
+                map.keys().cloned().collect()
+            };
+            for key in keys {
+                session::close_and_sign(
+                    &state.session_store,
+                    &state.session_db,
+                    &key,
+                    &state.session_signing_key,
+                    &state.session_signing_key_id,
+                    &state.session_signing_key_host,
+                    &state.session_signing_key_generated_at,
+                ).await;
+            }
+        }
+    ).await.ok();
+
     Ok(())
 }
 
@@ -1201,19 +1317,30 @@ pub(crate) fn is_hop_by_hop(header: &str) -> bool {
 
 /// Forward an already-obtained upstream SSE response to the client.
 /// Single-consumer variant (no FORK2 tee). Used by GeneralLane streaming passthrough.
-pub(crate) async fn stream_openai_passthrough(upstream: reqwest::Response) -> Response {
+///
+/// Returns the Response AND a oneshot Receiver that resolves to the SHA-256 hash
+/// of all bytes sent to the client. The receiver fires when the stream ends.
+/// On mid-stream error: the receiver is dropped (Err side) — callers should skip
+/// leaf recording if `rx.await` returns Err.
+pub(crate) async fn stream_openai_passthrough(
+    upstream: reqwest::Response,
+) -> (Response, tokio::sync::oneshot::Receiver<[u8; 32]>) {
     use axum::body::Body;
     use bytes::Bytes;
     use futures_util::StreamExt;
+    use sha2::{Digest, Sha256};
     use tokio_stream::wrappers::ReceiverStream;
 
     let status = upstream.status();
     let resp_headers = upstream.headers().clone();
     let (chunk_tx, chunk_rx) =
         tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(1024);
+    let (hash_tx, hash_rx) = tokio::sync::oneshot::channel::<[u8; 32]>();
 
     tokio::spawn(async move {
         let mut byte_stream = upstream.bytes_stream();
+        let mut hasher = Sha256::new();
+        let mut ok = true;
         // Per-chunk timeout: if no data arrives within 60s, treat as a stalled
         // connection and terminate the stream to free the connection pool entry.
         loop {
@@ -1224,10 +1351,12 @@ pub(crate) async fn stream_openai_passthrough(upstream: reqwest::Response) -> Re
             .await
             {
                 Ok(Some(Ok(chunk))) => {
+                    hasher.update(&chunk);
                     let _ = chunk_tx.send(Ok(chunk)).await;
                 }
                 Ok(Some(Err(e))) => {
                     let _ = chunk_tx.send(Err(std::io::Error::other(e.to_string()))).await;
+                    ok = false;
                     break;
                 }
                 Ok(None) => break, // stream complete
@@ -1236,10 +1365,16 @@ pub(crate) async fn stream_openai_passthrough(upstream: reqwest::Response) -> Re
                     let _ = chunk_tx
                         .send(Err(std::io::Error::other("upstream stream timed out after 60s")))
                         .await;
+                    ok = false;
                     break;
                 }
             }
         }
+        if ok {
+            let hash: [u8; 32] = hasher.finalize().into();
+            let _ = hash_tx.send(hash);
+        }
+        // If !ok: hash_tx is dropped → receiver gets Err → caller skips leaf recording
     });
 
     let stream = ReceiverStream::new(chunk_rx);
@@ -1249,9 +1384,11 @@ pub(crate) async fn stream_openai_passthrough(upstream: reqwest::Response) -> Re
             builder = builder.header(k, v);
         }
     }
-    builder
+    let response = builder
         .body(Body::from_stream(stream))
-        .unwrap_or_else(|_| Response::new(axum::body::Body::empty()))
+        .unwrap_or_else(|_| Response::new(axum::body::Body::empty()));
+
+    (response, hash_rx)
 }
 
 // ---------------------------------------------------------------------------
