@@ -252,7 +252,7 @@ pub(in crate::proxy) async fn handle_general_lane(
         session::record_leaf(
             &state.session_store,
             &state.session_db,
-            &store_key,
+            store_key,
             &req_hash,
             &resp_hash,
             provider,

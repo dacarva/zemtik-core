@@ -241,7 +241,7 @@ pub(in crate::proxy) async fn handle_zk_slow_lane(
         session::record_leaf(
             &state.session_store,
             &state.session_db,
-            &store_key_zk,
+            store_key_zk,
             &req_hash_zk,
             &resp_hash_zk,
             provider_zk,

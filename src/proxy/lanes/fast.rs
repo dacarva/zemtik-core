@@ -284,7 +284,7 @@ pub(in crate::proxy) async fn handle_fast_lane(
         &ev,
         &vault,
         &anon_meta,
-        &store_key,
+        store_key,
         &req_hash_bytes,
     )
     .await
