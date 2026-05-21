@@ -157,3 +157,36 @@ async fn test_receipt_stored_after_close_and_sign() {
     assert!(!row.signature.is_empty(), "signature must not be empty");
     assert!(!row.merkle_root.is_empty(), "merkle_root must not be empty");
 }
+
+/// Regression: provider field in session_leaves must accept "gemini" (not coerced to "openai").
+/// Before the fix, all non-anthropic providers fell into the else branch → "openai".
+/// Found by /qa on 2026-05-21.
+/// Report: .gstack/qa-reports/qa-report-zemtik-core-2026-05-21.md
+#[tokio::test]
+async fn test_record_leaf_gemini_provider_stored_correctly() {
+    use zemtik::session_test::{new_session_store, record_leaf, close_and_sign, get_latest_session_receipt};
+    use zemtik::session_cli::get_session_leaves;
+    use ed25519_dalek::SigningKey;
+
+    let store = new_session_store();
+    let db = make_session_db();
+    let req = [0xA1u8; 32];
+    let resp = [0xB2u8; 32];
+
+    // Record one leaf with provider="gemini" — must survive the DB round-trip unchanged.
+    record_leaf(&store, &db, "__global__", &req, &resp, "gemini", "general").await;
+
+    let seed = [0x77u8; 32];
+    let sk = SigningKey::from_bytes(&seed);
+    close_and_sign(&store, &db, "__global__", &sk, "k", "h", "g").await;
+
+    let conn = db.lock().unwrap();
+    let receipt = get_latest_session_receipt(&conn).unwrap().expect("receipt must exist");
+    let leaves = get_session_leaves(&conn, &receipt.session_id).unwrap();
+    assert_eq!(leaves.len(), 1, "must be exactly 1 leaf");
+    // SessionLeafRow tuple: (leaf_index, leaf_hash, req_hash, resp_hash, provider, lane)
+    assert_eq!(
+        leaves[0].4, "gemini",
+        "provider (index 4) must be stored as 'gemini', not coerced to 'openai'"
+    );
+}
