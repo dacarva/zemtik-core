@@ -527,9 +527,29 @@ pub async fn run_proxy(config: AppConfig) -> anyhow::Result<()> {
         println!();
     }
 
-    // Serve until shutdown signal (Ctrl+C).
+    // Serve until SIGINT (Ctrl+C) or SIGTERM (docker stop / systemd).
     axum::serve(listener, app)
-        .with_graceful_shutdown(async { tokio::signal::ctrl_c().await.ok(); })
+        .with_graceful_shutdown(async {
+            #[cfg(unix)]
+            {
+                use tokio::signal::unix::{signal, SignalKind};
+                let mut sigterm = signal(SignalKind::terminate()).ok();
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = async {
+                        if let Some(ref mut s) = sigterm {
+                            s.recv().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {}
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                tokio::signal::ctrl_c().await.ok();
+            }
+        })
         .await?;
 
     // Drain all active sessions (5s budget).

@@ -4,8 +4,10 @@
 **Audience:** Bank CISOs, enterprise security architects, and technical evaluators  
 **Goal:** Understand how Zemtik guarantees zero raw data exfiltration to external AI systems  
 
-**Scope note:** This document is aligned with **v0.14.0** (see `CHANGELOG.md`). The ZK slow-lane cryptography is unchanged in spirit from earlier releases.
+**Scope note:** This document is aligned with **v0.24.0** (see `CHANGELOG.md`). The ZK slow-lane cryptography is unchanged in spirit from earlier releases.
 
+- **v0.24.0 (breaking):** `receipt_mode.rs` deleted; `ZemtikMode::Receipt` removed; `ZEMTIK_MODE=receipt` → startup error with migration guide; `session_receipts_db_path` config field removed; `zemtik receipt show`/`receipt setup`/`status` CLI commands retired; new CLI: `zemtik receipt verify <session_id>`, `zemtik receipt list [--limit N]`; receipt recording always-on in standard proxy (all lanes wire `record_leaf` after response assembly)
+- **v0.23.0:** Session Merkle receipts Phases 1–3: `src/merkle.rs` (RFC6962 leaf + root), `src/proxy/session.rs` (`SessionStore`, `record_leaf`, `close_and_sign`, `handle_receipt_status`, `handle_receipt_latest`); receipts DB v11 migration (`session_receipts` + `session_leaves` tables); `GET /receipt/status`, `GET /receipt/latest` routes on standard proxy; Ed25519 HKDF-derived signing key; idle timeout 30 min + max age 4h
 - **v0.3.0–v0.4.0:** Intent extraction, routing, and FastLane middleware
 - **v0.5.x:** Timing instrumentation, Poseidon caching, outgoing prompt hash tracking, sidecar manifests, configurable `bb verify` timeout
 - **v0.6.0:** Supabase FastLane connector, configurable bind/CORS, multi-client support, `bb` process kill on timeout, hardened Supabase defaults
@@ -78,7 +80,7 @@ flowchart LR
 | Mode | Command | Role |
 |------|---------|------|
 | CLI pipeline | `cargo run` (default) | One-shot demo: seed 500 txs → batch sign → `nargo execute` → optional UltraHonk proof → OpenAI |
-| Proxy | `cargo run -- proxy` | Axum server (default `:4000`): intercepts `POST /v1/chat/completions`, runs intent → router → FastLane or ZK slow lane |
+| Proxy | `cargo run -- proxy` | Axum server (default `:4000`): intercepts `POST /v1/chat/completions`, runs intent → router → FastLane or ZK slow lane; receipt recording always-on |
 | Verify | `cargo run -- verify <bundle.zip>` | Offline `bb verify` on a portable proof bundle |
 | List | `cargo run -- list` | Prints recent rows from `~/.zemtik/receipts.db` (includes `intent_confidence` where present) |
 | List-tunnel | `cargo run -- list-tunnel` | Prints recent tunnel audit records from `~/.zemtik/tunnel_audit.db` |
@@ -86,6 +88,8 @@ flowchart LR
 | MCP stdio | `cargo run -- mcp` | MCP attestation proxy over stdio; integrates with Claude Desktop; wraps every tool call with ZK attestation; logs `McpAuditRecord` to `mcp_audit.db` |
 | MCP HTTP | `cargo run -- mcp-serve` | MCP attestation HTTP server on `:4001` (Streamable HTTP transport) for IDE/CI integrations |
 | List-mcp | `cargo run -- list-mcp` | Prints recent MCP audit records from `~/.zemtik/mcp_audit.db` |
+| Receipt list | `zemtik receipt list [--limit N]` | Prints table of closed sessions from `receipts.db` |
+| Receipt verify | `zemtik receipt verify <session_id>` | Validates provider counts, leaf hashes, Merkle root, and Ed25519 signature; exits 0 (VERIFIED) or 1 (ERROR) |
 
 External toolchain on PATH: **Noir** `nargo` (1.0.0-beta.19), **Barretenberg** `bb` (v4.x / UltraHonk; project docs use `v4.0.0-nightly`).
 
@@ -148,8 +152,8 @@ flowchart TD
 
 | Module | Responsibility |
 |--------|------------------|
-| `main.rs` | CLI routing: pipeline, `proxy`, `verify`, `list`, `list-tunnel`; `ZEMTIK_VALIDATE_ONLY` exit path |
-| `proxy.rs` | HTTP proxy, FastLane / ZK dispatch, receipt headers |
+| `main.rs` | CLI routing: pipeline, `proxy`, `verify`, `list`, `list-tunnel`, `receipt verify <id>`, `receipt list [--limit N]`; `ZEMTIK_VALIDATE_ONLY` exit path |
+| `proxy.rs` | HTTP proxy, FastLane / ZK dispatch, receipt headers; `GET /receipt/status` and `GET /receipt/latest` routes wired in standard mode |
 | `intent.rs` | `IntentBackend` trait, `RegexBackend`, dispatch to embed backend |
 | `intent_embed.rs` | `EmbeddingBackend`, schema index, cosine match |
 | `time_parser.rs` | `DeterministicTimeParser` (quarters, FY, months, relative, YTD, etc.) |
@@ -157,12 +161,14 @@ flowchart TD
 | `engine_fast.rs` | FastLane: generic `aggregate_table()` (SUM or COUNT) → `attest_fast_lane()` (`signing_version: 2`) |
 | `evidence.rs` | `EvidencePack` for both engines |
 | `db.rs` | SQLite / Supabase, seeding, signing, `aggregate_table()` / `query_aggregate_table()` (generic SUM/COUNT; `sum_by_category` deprecated v0.7.0), category codes for circuit |
+| `merkle.rs` | RFC6962 Merkle tree: `session_leaf(req_hash, resp_hash) = SHA-256(0x00 \|\| req_hash \|\| resp_hash)`; `merkle_root()` (binary tree, last-leaf duplication for odd counts); `proxy_merkle_leaf()` for hashing raw request bytes |
+| `proxy/session.rs` | `Session` struct (`leaves: Vec<[u8;32]>`, `anthropic_count`, `openai_count`); `SessionStore: Arc<TokioMutex<HashMap<String, Arc<TokioMutex<Session>>>>>` keyed by API key (`__global__` for unauthenticated); `record_leaf()`, `close_and_sign()`; idle timeout 30 min + max age 4h; `handle_receipt_status` (`GET /receipt/status`), `handle_receipt_latest` (`GET /receipt/latest`); `get_session_receipt_by_id`, `get_session_leaves`, `list_session_receipts`; exposed via `pub mod session_cli` in `lib.rs` |
 | `prover.rs` | `nargo` / `bb` subprocess pipeline |
 | `verify.rs` / `bundle.rs` | Bundle ZIP + offline verification |
 | `openai.rs` | Chat Completions client |
 | `config.rs` | Layered config + schema load |
-| `receipts.rs` | SQLite receipts ledger (CRUD + migrations: v9 adds `evidence_json TEXT`; v8 `manifest_key_id`; v7 idx; v6 rewrite fields; v5 `actual_row_count`; v3 `outgoing_prompt_hash`; v2 `engine_used`, `proof_hash`, `data_exfiltrated`, `intent_confidence`); `count_receipts()` and `update_evidence_json()` added in v0.13.4 |
-| `keys.rs` | BabyJubJub key at `~/.zemtik/keys/bank_sk` (0600) |
+| `receipts.rs` | SQLite receipts ledger (CRUD + migrations: v11 adds `session_receipts` + `session_leaves` tables; v9 adds `evidence_json TEXT`; v8 `manifest_key_id`; v7 idx; v6 rewrite fields; v5 `actual_row_count`; v3 `outgoing_prompt_hash`; v2 `engine_used`, `proof_hash`, `data_exfiltrated`, `intent_confidence`); `count_receipts()` and `update_evidence_json()` added in v0.13.4 |
+| `keys.rs` | BabyJubJub key at `~/.zemtik/keys/bank_sk` (0600); Ed25519 signing key derived via HKDF from `bank_sk` for session receipts |
 | `types.rs` | `IntentResult`, `Route`, `EngineResult`, `EvidencePack`, `ZemtikErrorCode`, `TunnelMatchStatus`, … |
 | `audit.rs` | JSON audit records under `audit/` |
 | `startup.rs` | Startup schema validation: Postgres column/row checks per table, ZK tools detection, `example_prompts` warnings, JSONL event log |
@@ -284,9 +290,79 @@ Per batch: reconstruct 4-level Poseidon tree → `eddsa_verify::<PoseidonHasher>
 
 `nargo execute` alone is a complete soundness check for the constraints; proof generation may be skipped or fail on CRS limits while execute still succeeds.
 
-### 9. Receipts, Bundles, and Verify (`receipts.rs`, `bundle.rs`, `verify.rs`)
+### 9. Receipts, Bundles, and Verify (`receipts.rs`, `bundle.rs`, `verify.rs`, `merkle.rs`, `proxy/session.rs`)
 
 ZK slow lane writes portable ZIP bundles under `~/.zemtik/receipts/` and rows in `receipts.db` (engine used, proof hash, prompt/request hashes, `intent_confidence` in v2, `outgoing_prompt_hash` in v3). Bundles at `bundle_version >= 2` include a `manifest.json` sidecar (SHA-256 of `public_inputs_readable.json`); `zemtik verify` enforces manifest presence for these bundles. **`cargo run -- verify`** replays `bb verify` on a bundle. The HTTP proxy also exposes a receipt viewer route for bundle ids (see `proxy.rs`).
+
+**Session Merkle receipts (v0.23+, always-on in standard proxy).** Every request through any proxy lane (FastLane, ZK, General, passthrough) automatically records a signed Merkle leaf into the active session. Sessions are keyed by API key (`__global__` for unauthenticated traffic). A session closes after 30 minutes of idle time or 4 hours of maximum age, at which point `close_and_sign()` computes the Merkle root and persists a `session_receipts` row to `receipts.db`.
+
+**Leaf construction (RFC6962):**
+
+```
+session_leaf(req_hash, resp_hash) = SHA-256(0x00 || req_hash || resp_hash)
+```
+
+`merkle_root()` builds a binary tree with last-leaf duplication for odd counts.
+
+**Ed25519 signature payload (canonical):**
+
+```
+merkle_root (32 bytes)
+|| session_id (UUID, UTF-8)
+|| leaf_count (u64 little-endian)
+|| "anthropic:" (10 bytes)
+|| anthropic_count (u64 little-endian)
+|| "openai:" (7 bytes)
+|| openai_count (u64 little-endian)
+```
+
+The signing key is derived via HKDF from `bank_sk` — no separate key file is stored.
+
+**`receipts.db` v11 migration** adds two tables to the same DB file as ZK receipts:
+
+```sql
+CREATE TABLE session_receipts (
+    session_id     TEXT PRIMARY KEY,
+    merkle_root    BLOB NOT NULL,
+    signature      BLOB NOT NULL,
+    leaf_count     INTEGER NOT NULL,
+    anthropic_count INTEGER NOT NULL DEFAULT 0,
+    openai_count   INTEGER NOT NULL DEFAULT 0,
+    started_at     TEXT NOT NULL,
+    closed_at      TEXT NOT NULL,
+    signing_key_id TEXT NOT NULL
+);
+
+CREATE TABLE session_leaves (
+    session_id  TEXT NOT NULL,
+    leaf_index  INTEGER NOT NULL,
+    req_hash    BLOB NOT NULL,
+    resp_hash   BLOB NOT NULL,
+    provider    TEXT NOT NULL DEFAULT 'anthropic',
+    leaf_hash   BLOB NOT NULL,
+    recorded_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, leaf_index)
+);
+```
+
+**Receipt CLI (`zemtik receipt`):**
+
+| Subcommand | Action |
+|------------|--------|
+| `receipt list [--limit N]` | Prints table of closed sessions from `receipts.db` |
+| `receipt verify <session_id>` | Validates provider counts, contiguous leaf indices, recomputes each leaf hash, recomputes Merkle root, verifies Ed25519 signature; exits 0 (VERIFIED) or 1 (ERROR) |
+
+**`GET /receipt/status`** — returns current session state:
+
+```json
+{"status": "active", "session_id": "...", "leaves": 12, "anthropic_leaves": 7, "openai_leaves": 5, "started_at": "...", "proxy_uptime_secs": 3600}
+```
+
+`status` values: `"none"` (no session yet), `"waiting"` (session open, 0 leaves), `"active"` (1 or more leaves recorded).
+
+**`GET /receipt/latest`** — returns most recently closed session receipt (HTTP 404 if no session has closed yet).
+
+**Migration note for `ZEMTIK_MODE=receipt` users.** The dedicated Receipt mode was removed in v0.24.0. Standard proxy mode now provides equivalent coverage automatically. Clients that previously set `ZEMTIK_MODE=receipt` will receive a startup error with a migration guide on upgrade. No configuration change is required to enable receipt recording — it is always active in standard proxy mode.
 
 ### 10. Health Endpoint (`GET /health`)
 
@@ -910,7 +986,7 @@ The following items are stable across patch and minor releases of `zemtik-core`.
 | Symbol | Kind | Notes |
 |--------|------|-------|
 | `AppConfig` | `struct` (`#[non_exhaustive]`) | Full resolved config; construct via `load_from_sources` or `AppConfig::default()` |
-| `ZemtikMode` | `enum` | `Standard` \| `Tunnel` |
+| `ZemtikMode` | `enum` | `Standard` \| `Tunnel` (v0.24.0: `Receipt` variant removed) |
 | `SchemaConfig` | `struct` | Loaded from `schema_config.json` |
 | `TableConfig` | `struct` | Per-table sensitivity + routing config |
 | `AggFn` | `enum` | `Sum` \| `Count` \| `Avg` |

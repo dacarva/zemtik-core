@@ -1,6 +1,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use sha2::Digest;
+
 use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -10,7 +12,7 @@ use serde_json::Value;
 use crate::anonymizer::Vault;
 use crate::intent::IntentError;
 use crate::receipts;
-use super::super::state::ProxyState;
+use super::super::{session, state::ProxyState};
 use super::super::ProxyError;
 use super::super::stream_openai_passthrough;
 
@@ -222,6 +224,14 @@ pub(in crate::proxy) async fn handle_general_lane(
     }
 
     // ── Non-streaming path ──────────────────────────────────────────────────
+    // Compute req_hash before body is borrowed by llm_backend.complete.
+    let req_hash: [u8; 32] = {
+        let req_bytes = serde_json::to_vec(&body).unwrap_or_default();
+        sha2::Sha256::digest(&req_bytes).into()
+    };
+    // Merkle session: always use __global__ so /receipt/status reflects all requests.
+    let store_key = "__global__";
+
     let (status_u16, mut resp_body) = state
         .llm_backend
         .complete(&body, &api_key)
@@ -229,6 +239,22 @@ pub(in crate::proxy) async fn handle_general_lane(
         .map_err(|e| ProxyError::Internal(anyhow::anyhow!("GeneralLane upstream error: {}", e)))?;
 
     let resp_status = StatusCode::from_u16(status_u16).unwrap_or(StatusCode::OK);
+
+    // Record Merkle leaf for this GeneralLane request.
+    {
+        let resp_bytes = serde_json::to_vec(&resp_body).unwrap_or_default();
+        let resp_hash: [u8; 32] = sha2::Sha256::digest(&resp_bytes).into();
+        let provider = if state.config.llm_provider == "anthropic" { "anthropic" } else { "openai" };
+        session::record_leaf(
+            &state.session_store,
+            &state.session_db,
+            &store_key,
+            &req_hash,
+            &resp_hash,
+            provider,
+            "general",
+        ).await;
+    }
 
     // Extract _zemtik_resolved_model from AnthropicBackend and inject into zemtik_meta.
     // Also update the "model" field so the evidence pack reflects the actual model used,
