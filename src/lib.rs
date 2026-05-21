@@ -28,7 +28,6 @@
 pub mod config;
 pub mod error;
 #[doc(hidden)] pub mod proxy;
-#[doc(hidden)] pub mod receipt_mode;
 #[doc(hidden)] pub mod merkle;
 pub mod types;
 
@@ -59,12 +58,20 @@ pub async fn run_proxy(config: AppConfig) -> Result<(), ZemtikError> {
     proxy::run_proxy(config).await.map_err(ZemtikError::from)
 }
 
-/// Test-only re-exports for the session module.
-/// Allows integration tests in `tests/` to call session functions directly.
+/// Re-exports for the session module — used by the CLI binary and integration tests.
 #[doc(hidden)]
 pub mod session_test {
     pub use crate::proxy::session::{
         new_session_store, record_leaf, close_and_sign,
         get_latest_session_receipt, SessionStore, SessionReceiptRow, Session,
+    };
+}
+
+/// Public session read API for CLI commands (`zemtik receipt verify`, `zemtik receipt list`).
+#[doc(hidden)]
+pub mod session_cli {
+    pub use crate::proxy::session::{
+        get_session_receipt_by_id, get_session_leaves,
+        list_session_receipts, SessionReceiptRow, SessionLeafRow,
     };
 }

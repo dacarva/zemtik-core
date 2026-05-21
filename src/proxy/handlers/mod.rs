@@ -160,7 +160,6 @@ pub(super) async fn handle_health(State(state): State<Arc<ProxyState>>) -> impl 
         let mode_str = match state.config.mode {
             crate::config::ZemtikMode::Tunnel => "tunnel",
             crate::config::ZemtikMode::Standard => "standard",
-            crate::config::ZemtikMode::Receipt => "receipt",
         };
         obj.insert("mode".to_string(), serde_json::json!(mode_str));
         obj.insert("llm_provider".to_string(), serde_json::json!(state.config.llm_provider));
