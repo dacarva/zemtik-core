@@ -296,7 +296,7 @@ pub fn insert_receipt(conn: &Connection, r: &Receipt) -> anyhow::Result<()> {
 }
 
 /// Update the evidence_json field on an existing receipt (used when the evidence pack
-/// is built after the initial receipt insert, e.g. ZK SlowLane path).
+/// is built after the initial receipt insert).
 pub fn update_evidence_json(conn: &Connection, receipt_id: &str, json: &str) -> anyhow::Result<()> {
     conn.execute(
         "UPDATE receipts SET evidence_json = ?1 WHERE receipt_id = ?2",

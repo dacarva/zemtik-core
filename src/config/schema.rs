@@ -29,8 +29,7 @@ pub struct SchemaConfig {
 }
 
 /// Aggregation function. Uppercase required in JSON: "SUM", "COUNT", or "AVG".
-/// For critical tables: SUM and COUNT route to ZK SlowLane (one proof each).
-/// AVG routes to ZK SlowLane as a composite: SUM proof + COUNT proof + BabyJubJub attestation (~40-120s).
+/// All tables use FastLane (Ed25519 attestation) since v0.25.0. AVG is not supported.
 #[derive(Debug, Deserialize, Serialize, Clone, Default, PartialEq, Eq, Hash)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum AggFn {
@@ -49,13 +48,13 @@ impl AggFn {
         }
     }
 
-    /// Name of the compiled circuit artifact directory for this aggregation.
-    /// AVG has no dedicated circuit — it uses sum/ and count/ sequentially.
+    /// Legacy: returns a circuit artifact dir name for SUM/COUNT; None for AVG.
+    /// ZK circuits removed in v0.25.0; this method is retained for compat only.
     pub fn circuit_artifact_name(&self) -> Option<&'static str> {
         match self {
             AggFn::Sum => Some("sum"),
             AggFn::Count => Some("count"),
-            AggFn::Avg => None, // composite: uses sum + count
+            AggFn::Avg => None,
         }
     }
 }
@@ -259,22 +258,10 @@ pub fn validate_schema_config(config: &SchemaConfig, require_embed_fields: bool)
             );
         }
 
-        // AVG on low-sensitivity tables: not supported (FastLane has no composite path).
-        if tc.agg_fn == AggFn::Avg && tc.sensitivity == "low" {
+        // AVG is not yet supported on any sensitivity level since v0.25.0 (ZK SlowLane removed).
+        if tc.agg_fn == AggFn::Avg {
             anyhow::bail!(
-                "schema_config: table '{}': agg_fn=AVG is not supported for low-sensitivity tables. \
-                 AVG requires the ZK SlowLane composite pipeline. Set sensitivity to 'critical' or \
-                 use agg_fn=SUM or agg_fn=COUNT instead.",
-                key
-            );
-        }
-
-        // AVG on critical tables: composite ZK proof (SUM + COUNT). Warn about latency.
-        if tc.agg_fn == AggFn::Avg && tc.sensitivity == "critical" {
-            eprintln!(
-                "[INFO] schema_config: table '{}': agg_fn=AVG on a critical table runs two ZK \
-                 pipeline proofs sequentially (~40-120s per request). The response will include \
-                 sum_proof_hash and count_proof_hash with avg_evidence_model='zk_composite+attestation'.",
+                "schema_config: table '{}': agg_fn=AVG is not supported. Use agg_fn=SUM or agg_fn=COUNT instead.",
                 key
             );
         }

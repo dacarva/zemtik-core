@@ -8,7 +8,7 @@
 //!
 //! Both modes share the same FORK 1+2 pattern:
 //!   FORK 1: Execute tool, return result immediately (zero latency change for user).
-//!   FORK 2 (tokio::spawn): Sign (tool_name, input_hash, output_hash, ts) with BabyJubJub,
+//!   FORK 2 (tokio::spawn): Sign (tool_name, input_hash, output_hash, ts) with Ed25519,
 //!           append signed record to mcp_audit.db. 1-second timeout.
 //!
 //! Security:
@@ -373,7 +373,7 @@ impl ServerHandler for ZemtikMcpHandler {
             }).unwrap_or_default();
 
             let base = format!(
-                "Zemtik MCP Proxy: attests every tool call with BabyJubJub EdDSA. \
+                "Zemtik MCP Proxy: attests every tool call with Ed25519. \
                  Use zemtik_read_file to read files, zemtik_fetch to HTTP GET URLs.{host_files_hint}"
             );
             let analyze_hint = if self.state.anonymizer_enabled {
@@ -1889,7 +1889,7 @@ fn builtin_tools(anonymizer_enabled: bool) -> Vec<Tool> {
              text with [[Z:xxxx:n]] tokens replacing names, emails, IDs, phone numbers, \
              addresses, and other personal data. Call this BEFORE analyzing any document \
              content the user pastes or loads. Zemtik attests the transformation with \
-             BabyJubJub EdDSA. Tokens are stable within one call; a fresh session is issued \
+             Ed25519. Tokens are stable within one call; a fresh session is issued \
              per invocation — do not assume token mapping persists across calls.",
             {
                 let mut m = serde_json::Map::new();

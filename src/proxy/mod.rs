@@ -473,7 +473,7 @@ pub async fn run_proxy(config: AppConfig) -> anyhow::Result<()> {
     } else {
         println!("[PROXY] Listening on http://{}", addr);
         println!(
-            "[PROXY] Intercepts POST /v1/chat/completions → ZK pipeline → forwards to OpenAI"
+            "[PROXY] Intercepts POST /v1/chat/completions → FastLane attestation → forwards to OpenAI"
         );
         println!(
             "[PROXY] Point your app to http://{} instead of api.openai.com",
@@ -537,7 +537,7 @@ pub async fn run_proxy(config: AppConfig) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Intercept /v1/chat/completions: extract intent → route → FastLane or ZK pipeline.
+/// Intercept /v1/chat/completions: extract intent → route → FastLane or GeneralLane.
 async fn handle_chat_completions(
     State(state): State<Arc<ProxyState>>,
     headers: HeaderMap,
@@ -1208,7 +1208,7 @@ fn rewriting_disabled_400() -> Response {
         .into_response()
 }
 
-/// HTTP 400 for stream:true sent to a data lane (FastLane or ZK SlowLane).
+/// HTTP 400 for stream:true sent to a data lane (FastLane).
 /// Separate from the entry guard so rewriter dispatch paths can also call it.
 fn streaming_not_supported_for_data_lane() -> Response {
     (
@@ -1225,26 +1225,6 @@ fn streaming_not_supported_for_data_lane() -> Response {
     )
         .into_response()
 }
-
-/// Compute the BN254 Fr field element encoding of a user prompt for circuit public input #6.
-///
-/// Spec: SHA-256(prompt_bytes) → mask top 3 bits (AND 0x1f on byte 0) → "0x<64 hex chars>"
-///
-/// Masking top 3 bits guarantees the value is strictly less than the BN254 Fr modulus p
-/// (p ≈ 0x30644e72... — first byte 0x30 means any value with byte[0] ≤ 0x1f is < p).
-/// Using 0x3f (2 bits) is insufficient: values 0x31...–0x3f... would exceed p and be
-/// silently reduced mod p by the proving backend, creating a verifier/prover mismatch.
-///
-/// Independent verification:
-///   Python: import hashlib; h = hashlib.sha256(prompt.encode()).digest(); h = bytes([h[0]&0x1f]) + h[1:]; print("0x" + h.hex())
-pub fn compute_prompt_hash_field(prompt: &str) -> String {
-    let hash = Sha256::digest(prompt.as_bytes());
-    let mut buf: [u8; 32] = hash.into();
-    buf[0] &= 0x1f; // clear top 3 bits → guaranteed < BN254 Fr modulus
-    format!("0x{}", hex::encode(buf))
-}
-
-
 
 // ---------------------------------------------------------------------------
 // Shared streaming helpers (used by GeneralLane and tunnel mode)
@@ -1473,56 +1453,4 @@ mod proxy_error_tests {
         );
     }
 
-    // ── compute_prompt_hash_field tests ──────────────────────────────────────
-
-    /// Known-answer test: SHA-256("hello world") with top-3 bits masked must produce
-    /// a stable hex output. Pins the derivation spec across refactors.
-    #[test]
-    fn test_compute_prompt_hash_field_known_answer() {
-        // SHA-256("hello world") = b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9
-        // byte[0] = 0xb9 = 0b10111001; after &= 0x1f: 0b00011001 = 0x19
-        // Full expected: 0x194d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9
-        let result = compute_prompt_hash_field("hello world");
-        assert_eq!(
-            result,
-            "0x194d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9",
-            "SHA-256('hello world') with 0x1f mask must match known-answer value"
-        );
-        // Redundant checks kept for clarity.
-        assert!(result.starts_with("0x"), "must be 0x-prefixed hex");
-        assert_eq!(result.len(), 66, "must be 0x + 64 hex chars (32 bytes)");
-        // Top-3-bits mask: byte[0] & 0xe0 must be zero (bits 7, 6, 5 clear).
-        let first_byte = u8::from_str_radix(&result[2..4], 16).expect("valid hex");
-        assert_eq!(first_byte & 0xe0, 0, "top 3 bits of field element must be clear (BN254 Fr safety)");
-    }
-
-    /// Empty string produces a valid, non-zero field element (SHA-256 of empty = non-zero).
-    #[test]
-    fn test_compute_prompt_hash_field_empty_string_is_nonzero() {
-        let result = compute_prompt_hash_field("");
-        assert!(result.starts_with("0x"), "must be 0x-prefixed hex");
-        // SHA-256("") = e3b0c44298... — byte[0] = 0xe3 & 0x1f = 0x03 (non-zero)
-        assert_ne!(result, "0x0000000000000000000000000000000000000000000000000000000000000000",
-            "SHA-256 of empty string is never zero");
-        // Top 3 bits must still be clear.
-        let first_byte = u8::from_str_radix(&result[2..4], 16).expect("valid hex");
-        assert_eq!(first_byte & 0xe0, 0, "top 3 bits must be clear for BN254 Fr safety");
-    }
-
-    /// Different prompts produce different field values (no collision in test vectors).
-    #[test]
-    fn test_compute_prompt_hash_field_different_prompts_differ() {
-        let h1 = compute_prompt_hash_field("what is the total aws spend for Q1 2024?");
-        let h2 = compute_prompt_hash_field("count transactions for client 123");
-        assert_ne!(h1, h2, "different prompts must produce different field values");
-    }
-
-    /// Same prompt always produces the same field value (deterministic).
-    #[test]
-    fn test_compute_prompt_hash_field_deterministic() {
-        let prompt = "show me the quarterly revenue breakdown";
-        let h1 = compute_prompt_hash_field(prompt);
-        let h2 = compute_prompt_hash_field(prompt);
-        assert_eq!(h1, h2, "same prompt must always produce same field value");
-    }
 }

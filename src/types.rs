@@ -53,8 +53,8 @@ pub struct Transaction {
     pub client_id: i64,
     pub amount: u64,
     pub category: u64,
-    /// Schema-config table key (e.g. "aws_spend"). Used by poseidon_of_string
-    /// at the ZK boundary. Stored as-is from DB; category: u64 stays for DB INSERTs.
+    /// Schema-config table key (e.g. "aws_spend"). Stored as-is from DB;
+    /// category: u64 stays for DB INSERTs.
     pub category_name: String,
     pub timestamp: u64,
 }
@@ -152,7 +152,7 @@ fn default_llm_provider() -> String {
 #[derive(Serialize, Deserialize)]
 pub struct EvidencePack {
     pub engine_used: String,
-    /// ZK path: SHA-256(ultraHonk_proof_bytes)
+    /// Legacy field — always None since v0.25.0 (ZK SlowLane removed); retained for DB compat.
     pub proof_hash: Option<String>,
     /// FastLane path: SHA-256(sig_bytes)
     pub attestation_hash: Option<String>,
@@ -270,10 +270,8 @@ impl SchemaValidationResult {
     pub fn status_summary(&self) -> &'static str {
         if self.skipped {
             "skipped"
-        } else if self.tables.iter().any(|t| !t.warnings.is_empty())
-            || !self.zk_tools.nargo
-            || !self.zk_tools.bb
-        {
+        } else if self.tables.iter().any(|t| !t.warnings.is_empty()) {
+            // zk_tools removed from warning condition in v0.25.0 (nargo/bb no longer required).
             "warnings"
         } else {
             "ok"
@@ -396,9 +394,10 @@ pub struct McpAuditRecord {
     pub preview_input: String,
     /// First 500 chars of JSON-serialized tool result.
     pub preview_output: String,
-    /// BabyJubJub EdDSA signature over (tool_name||input_hash||output_hash||ts) as hex.
+    /// Ed25519 signature over (tool_name||input_hash||output_hash||ts) as hex (v0.25.0+).
+    /// Legacy rows contain a BabyJubJub signature — check sig_algorithm to distinguish.
     pub attestation_sig: String,
-    /// BabyJubJub public key hex (enables offline verification without side-channel access).
+    /// Ed25519 public key hex (v0.25.0+); BabyJubJub key hex for legacy rows.
     pub public_key_hex: String,
     /// FORK 1 execution time in milliseconds.
     pub duration_ms: u64,

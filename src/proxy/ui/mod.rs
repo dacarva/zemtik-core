@@ -248,8 +248,7 @@ pub(in crate::proxy) fn render_verify_page(r: &receipts::Receipt, readable: Opti
 {evidence_json_pretty}
 
 <p class="footer">
-  Verify this receipt independently: <code>zemtik verify &lt;bundle.zip&gt;</code> (ZK SlowLane only)<br>
-  Requires only the <code>bb</code> binary (Barretenberg ≥ v4).
+  Receipts carry an Ed25519 attestation. Verify the signing key via <code>GET /health</code>.
 </p>
 </body>
 </html>"#,

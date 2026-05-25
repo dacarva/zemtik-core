@@ -41,8 +41,8 @@ pub fn evidence_summary(
 
 /// Build an EvidencePack from either engine's output.
 ///
-/// FastLane path: `attestation_hash` is set, `proof_hash` is None.
-/// ZK SlowLane path: `proof_hash` is set, `attestation_hash` is None.
+/// FastLane path: `attestation_hash` is set, `proof_hash` is always None (v0.25.0+).
+/// `proof_hash` retained in schema for DB compat with legacy ZK SlowLane rows.
 /// `outgoing_prompt_hash`: SHA-256 of the JSON payload sent to the LLM (Rust-layer commitment).
 /// `human_summary` and `checks_performed`: call `evidence_summary` first and pass the results.
 #[allow(clippy::too_many_arguments)]

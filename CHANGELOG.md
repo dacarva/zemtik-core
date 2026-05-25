@@ -2,6 +2,45 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.25.0] - 2026-05-25
+
+### License change
+
+- **BUSL-1.1**: zemtik-core is now released under the Business Source License 1.1.
+  Production use requires a commercial license; non-production use is free.
+  The license converts to Apache-2.0 four years after each release date.
+  See `LICENSE` for the full terms and the Additional Use Grant.
+
+### Breaking changes
+
+- **ZK SlowLane removed**: The Noir + Barretenberg ZK proof pipeline is deleted.
+  All data-lane queries now route through FastLane (Ed25519 attestation).
+  `sensitivity="critical"` in `schema_config.json` no longer triggers a ZK proof —
+  it is accepted for config compatibility but routing is always FastLane.
+- **`agg_fn=AVG` removed**: The AVG composite pipeline (sequential SUM+COUNT ZK proofs)
+  is not supported. Use SUM or COUNT. Config validation now returns an error on startup.
+- **Ed25519 replaces BabyJubJub**: FastLane attestation signatures are now Ed25519
+  (RFC 8032) via `ed25519-dalek`. Existing receipts with BabyJubJub signatures
+  (`signing_version < 2`) remain in the DB but cannot be re-verified with the new key.
+- **`evidence_version: 3`**: All new evidence packs carry `evidence_version: 3`
+  (Ed25519). Legacy JSON without the field deserializes as version 2.
+- **GPL dependencies removed**: `poseidon-rs` and `babyjubjub-rs` (both GPL-3.0)
+  are no longer in the dependency tree. `cargo deny check licenses` now passes clean.
+
+### Added
+
+- **`deny.toml`**: `cargo-deny` config added for license enforcement. CI runs
+  `cargo deny check licenses` on every push.
+- **`NOTICE`**: Attribution file added alongside `LICENSE`.
+
+### Removed
+
+- `src/prover.rs`, `src/verify.rs`, `src/bundle.rs` — ZK proof orchestration deleted.
+- `circuit/` subdirectories (sum, count, lib) — Noir mini-circuits deleted.
+- `ZEMTIK_SKIP_CIRCUIT_VALIDATION` — env var still parsed for backward-compat but is a no-op.
+- `Route::ZkSlowLane` enum variant removed; only `FastLane` and `GeneralLane` remain.
+- `zk_tools` block removed from `/health` response.
+
 ## [0.24.0] - 2026-05-21
 
 ### Breaking changes

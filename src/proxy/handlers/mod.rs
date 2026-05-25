@@ -229,10 +229,7 @@ pub(super) async fn handle_health(State(state): State<Arc<ProxyState>>) -> impl 
                 "row_count": t.row_count,
                 "warnings": t.warnings,
             })).collect::<Vec<_>>(),
-            "zk_tools": {
-                "nargo": sv.zk_tools.nargo,
-                "bb": sv.zk_tools.bb,
-            }
+            // zk_tools removed in v0.25.0: ZK SlowLane deleted, nargo/bb no longer required.
         });
         obj.insert("schema_validation".to_string(), sv_json);
     }
