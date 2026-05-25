@@ -47,21 +47,11 @@ use rmcp::{
         session::never::NeverSessionManager,
     },
 };
-use num_bigint::BigInt;
+use ed25519_dalek::Signer as _;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
-use std::sync::LazyLock;
-
-/// BN254 scalar field order. SHA-256 outputs ~25% values outside this range; reduce mod r.
-static BN254_FIELD_ORDER: LazyLock<BigInt> = LazyLock::new(|| {
-    BigInt::parse_bytes(
-        b"21888242871839275222246405745257275088548364400416034343698204186575808495617",
-        10,
-    )
-    .expect("BN254 scalar field order")
-});
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -220,10 +210,10 @@ pub async fn ssrf_dns_guard(
 /// Shared state cloned into every handler instance.
 #[derive(Clone)]
 pub struct McpHandlerState {
-    /// Raw 32-byte BabyJubJub key seed (for reconstruction in spawn_blocking).
+    /// Raw 32-byte bank_sk seed (for HKDF-derived Ed25519 key reconstruction in spawn_blocking).
     /// Wrapped in Zeroizing so the stack/heap copy is zeroed on drop.
     pub key_seed: Arc<Zeroizing<[u8; 32]>>,
-    /// BabyJubJub public key hex (cached at startup for audit records).
+    /// Ed25519 verifying key hex (SHA-256(seed) fingerprint; cached at startup for audit records).
     pub public_key_hex: String,
     /// MCP operating mode.
     pub mode: McpMode,
@@ -258,24 +248,20 @@ pub struct McpHandlerState {
 }
 
 impl McpHandlerState {
-    /// Build from AppConfig. Loads/generates BabyJubJub key.
+    /// Build from AppConfig. Loads/generates Ed25519 key (HKDF-derived from bank_sk seed).
     pub fn from_config(config: &AppConfig, is_stdio: bool) -> anyhow::Result<Self> {
-        let key = load_or_generate_key(&config.keys_dir)
+        let seed_bytes = load_or_generate_key(&config.keys_dir)
             .map_err(|e| anyhow::anyhow!(
                 "Zemtik MCP key load failed: {}\n\
                  Hint: ensure ~/.zemtik/keys/ is writable.",
                 e
             ))?;
 
-        // Derive public key hex from the BabyJubJub key
-        let pub_key = key.public();
-        let public_key_hex = format!("{}:{}", pub_key.x, pub_key.y);
+        // Derive Ed25519 public key hex from HKDF-derived key (same derivation as proxy startup).
+        let (_, verifying_key) = crate::keys::derive_manifest_signing_keypair(&seed_bytes)
+            .context("derive manifest signing keypair for MCP handler")?;
+        let public_key_hex = hex::encode(verifying_key.as_bytes());
 
-        // Read seed bytes from the key file directly for use in spawn_blocking
-        let key_path = config.keys_dir.join("bank_sk");
-        let seed_bytes = std::fs::read(&key_path)
-            .context("read key seed for MCP handler")?;
-        anyhow::ensure!(seed_bytes.len() == 32, "key seed must be 32 bytes");
         let mut seed = Zeroizing::new([0u8; 32]);
         seed.copy_from_slice(&seed_bytes);
 
@@ -1308,20 +1294,13 @@ fn sign_and_write(
     let message = format!("{}{}{}{}", tool_name, input_hash, output_hash, ts);
     let message_hash = sha256_bytes(message.as_bytes());
 
-    // Move the seed bytes into import rather than cloning again — avoids a second unzeroized copy.
-    // std::mem::take replaces the inner Vec with an empty one (which Zeroizing zeroes on drop).
-    let mut seed: Zeroizing<Vec<u8>> = Zeroizing::new(state.key_seed.as_ref().to_vec());
-    let key = babyjubjub_rs::PrivateKey::import(std::mem::take(&mut *seed))
-        .map_err(|e| anyhow::anyhow!("import key: {}", e))?;
+    // Derive Ed25519 signing key from seed via HKDF (same derivation path as proxy FastLane).
+    let (signing_key, _) = crate::keys::derive_manifest_signing_keypair(state.key_seed.as_ref())
+        .map_err(|e| anyhow::anyhow!("derive signing key: {}", e))?;
+    let sig = signing_key.sign(&message_hash);
 
-    let msg_raw = BigInt::from_bytes_le(num_bigint::Sign::Plus, &message_hash);
-    let msg_bigint = msg_raw % &*BN254_FIELD_ORDER;
-
-    let sig = key.sign(msg_bigint)
-        .map_err(|e| anyhow::anyhow!("sign: {}", e))?;
-
-    // sig_hex: r_b8.x and s as decimal strings joined with ":"
-    let sig_hex = format!("{}:{}", sig.r_b8.x, sig.s);
+    // sig_hex: hex-encoded 64-byte Ed25519 signature
+    let sig_hex = hex::encode(sig.to_bytes());
 
     // Use caller-supplied plaintext previews when available (e.g. ZEMTIK_ANONYMIZER_DEBUG_PREVIEW=true
     // on zemtik_analyze); otherwise store a sentinel so auditors know preview is disabled, not missing.

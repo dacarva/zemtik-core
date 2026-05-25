@@ -1,107 +1,20 @@
 use anyhow::Context;
-pub use babyjubjub_rs::PrivateKey;
-use babyjubjub_rs::Fr;
-use ff_ce::{Field, PrimeField, PrimeFieldRepr};
-use num_bigint::{BigInt, Sign};
-use poseidon_rs::Poseidon;
 use rusqlite::Connection;
 use serde::Deserialize;
 
-use crate::types::{SignatureData, Transaction, TransactionBatch};
+use crate::types::Transaction;
 
-// Category codes matching the Noir circuit's public inputs.
-pub const CAT_PAYROLL: u64 = 1;
-pub const CAT_AWS: u64 = 2;
-pub const CAT_COFFEE: u64 = 3;
-pub const CAT_DEAL_SIZE: u64 = 4;
-
-/// Compute the Poseidon BN254 hash of a table name string.
-///
-/// Canonicalizes input (trim + lowercase) and encodes as 3×31-byte chunks
-/// zero-padded → 3 Fr elements → poseidon hash (arity 3).
-/// Compatible with `bn254::hash_3` in the Noir circuit.
-///
-/// Max input length after canonicalization: 93 bytes (3 × 31).
-pub fn poseidon_of_string(s: &str) -> anyhow::Result<Fr> {
-    use std::cell::RefCell;
-    use std::collections::HashMap;
-
-    thread_local! {
-        static CACHE: RefCell<HashMap<String, Fr>> = RefCell::new(HashMap::new());
-    }
-
-    let key = s.trim().to_ascii_lowercase();
-
-    // Fast path: ~996 of 1001 calls per ZK request hit the same 3-5 category names.
-    let cached = CACHE.with(|c| c.borrow().get(&key).copied());
-    if let Some(fr) = cached {
-        return Ok(fr);
-    }
-
-    anyhow::ensure!(!key.is_empty(), "poseidon_of_string: empty string is not a valid table key");
-    anyhow::ensure!(
-        key.is_ascii(),
-        "poseidon_of_string: key '{}' contains non-ASCII bytes — table keys must be ASCII",
-        key
-    );
-    anyhow::ensure!(
-        key.len() <= 93,
-        "poseidon_of_string: input '{}' is {} bytes (max 93)",
-        key,
-        key.len()
-    );
-
-    let bytes = key.as_bytes();
-    let mut chunks = [Fr::zero(); 3];
-    for (i, chunk_fr) in chunks.iter_mut().enumerate() {
-        let start = i * 31;
-        if start >= bytes.len() {
-            // Already zero-initialized
-            continue;
-        }
-        let end = std::cmp::min(start + 31, bytes.len());
-        // Encode bytes as least-significant part of a 31-byte big-endian chunk,
-        // matching Noir's Field literal: 0x000...006177735f7370656e64 for "aws_spend".
-        // bytes go at the END (LSB side) of padded, with leading zeros.
-        let len = end - start;
-        let mut padded = [0u8; 31];
-        padded[31 - len..].copy_from_slice(&bytes[start..end]);
-        // Place the 31-byte chunk as the low bytes of a 32-byte big-endian Field.
-        let mut be_buf = [0u8; 32];
-        be_buf[1..32].copy_from_slice(&padded);
-        let big = BigInt::from_bytes_be(Sign::Plus, &be_buf);
-        *chunk_fr = Fr::from_str(&big.to_string())
-            .ok_or_else(|| anyhow::anyhow!("chunk {} exceeds BN254 field order", i))?;
-    }
-
-    let poseidon = Poseidon::new();
-    let result = poseidon
-        .hash(chunks.to_vec())
-        .map_err(|e| anyhow::anyhow!("poseidon hash failed: {}", e))?;
-
-    CACHE.with(|c| c.borrow_mut().insert(key, result));
-    Ok(result)
-}
-
-// Q1 2024 UNIX timestamp boundaries.
+// Q1 2024 UNIX timestamp boundaries (retained for seed data generator).
 pub const Q1_START: u64 = 1_704_067_200; // 2024-01-01 00:00:00 UTC
 pub const Q1_END: u64 = 1_711_929_599; // 2024-03-31 23:59:59 UTC
 
-
-/// Number of transactions per batch. Must match TX_COUNT in main.nr.
-pub const BATCH_SIZE: usize = 50;
-
-/// Map a category integer to its schema-config key (must match schema_config.json table keys).
-///
-/// These values are stored in transactions.category_name and used by FastLane's
-/// sum_by_category() query. They must align with the keys in schema_config.json
-/// so that intent.rs → extract_intent() → category_name routes correctly.
+/// Map a category integer to its schema-config key.
 fn category_name(cat: u64) -> &'static str {
     match cat {
-        CAT_PAYROLL => "payroll",
-        CAT_AWS => "aws_spend",
-        CAT_COFFEE => "travel",
-        CAT_DEAL_SIZE => "deal_size",
+        1 => "payroll",
+        2 => "aws_spend",
+        3 => "travel",
+        4 => "deal_size",
         _ => "unknown",
     }
 }
@@ -144,88 +57,27 @@ pub async fn init_db() -> anyhow::Result<DbBackend> {
     }
 }
 
-/// Maximum number of transactions supported by the ZK SlowLane circuit
-/// (BATCH_COUNT=10 × BATCH_SIZE=50 = 500).
-pub const MAX_ZK_TX_COUNT: usize = BATCH_SIZE * 10;
-
-/// Sentinel category name used for dummy padding transactions.
-/// Its Poseidon hash never matches any real category because
-/// the '__' prefix is not a valid table key (validated at startup).
-pub const DUMMY_CATEGORY: &str = "__zemtik_dummy__";
-
-/// Fetch transactions for a given client and pad to exactly MAX_ZK_TX_COUNT (500).
-///
-/// - N == MAX_ZK_TX_COUNT: pass through unchanged.
-/// - N < MAX_ZK_TX_COUNT: pad with dummy sentinel transactions (amount=0, timestamp=0,
-///   category_name="__zemtik_dummy__"). Dummies are excluded naturally by the
-///   circuit predicate filter since their Poseidon hash never matches any real category.
-/// - N > MAX_ZK_TX_COUNT: hard-fail — the circuit requires exactly 500 transactions.
-///   Future fix: parametric circuit (P1-1 in ZK_SLOWLANE_SPEC.md).
-pub async fn query_transactions(
-    backend: &DbBackend,
-    client_id: i64,
-) -> anyhow::Result<TransactionBatch> {
-    let mut txns = match backend {
-        DbBackend::Sqlite(conn) => query_sqlite(conn, client_id)?,
-        DbBackend::Supabase { url, key, client } => {
-            query_supabase(client, url, key, client_id).await?
-        }
-    };
-
-    let actual_row_count = txns.len();
-
-    if actual_row_count > MAX_ZK_TX_COUNT {
-        anyhow::bail!(
-            "Too many matching rows (N={}); ZK SlowLane supports up to {} transactions per query. \
-             Narrow the time range or set sensitivity to 'low' to use FastLane instead.",
-            actual_row_count,
-            MAX_ZK_TX_COUNT
-        );
-    }
-
-    // Pad with dummy sentinel transactions to reach exactly MAX_ZK_TX_COUNT.
-    if actual_row_count < MAX_ZK_TX_COUNT {
-        let padding_count = MAX_ZK_TX_COUNT - actual_row_count;
-        for _ in 0..padding_count {
-            txns.push(Transaction {
-                id: 0,
-                client_id: 0,
-                amount: 0,
-                category: 0,
-                category_name: DUMMY_CATEGORY.to_owned(),
-                timestamp: 0,
-            });
-        }
-    }
-
-    Ok(TransactionBatch {
-        transactions: txns,
-        actual_row_count,
-    })
-}
 
 // -------------------------------------------------------------------------
 // Shared seed data generator
 // -------------------------------------------------------------------------
 
-/// Generate the canonical 500 demo transactions. Used by both SQLite and
-/// Supabase seeders to guarantee identical data.
+/// Generate the canonical 500 demo transactions.
 fn generate_seed_transactions() -> Vec<Transaction> {
     let day = 86_400u64;
     (0..500u64)
         .map(|i| {
             let (category, base_amount) = match i % 4 {
-                0 => (CAT_PAYROLL, 45_000u64),
-                1 => (CAT_AWS, 8_500u64),
-                2 => (CAT_COFFEE, 250u64),
-                _ => (CAT_DEAL_SIZE, 12_000u64),
+                0 => (1u64, 45_000u64), // payroll
+                1 => (2u64, 8_500u64),  // aws_spend
+                2 => (3u64, 250u64),    // travel
+                _ => (4u64, 12_000u64), // deal_size
             };
             Transaction {
                 id: i as i64 + 1,
                 client_id: 123,
                 amount: base_amount + (i / 3) * 100,
                 category,
-                // category_name is still used here by the seeder (NOT dead code post-Sprint 2)
                 category_name: category_name(category).to_owned(),
                 timestamp: Q1_START + i * (day * 90 / 500),
             }
@@ -605,30 +457,13 @@ fn seed_sqlite(conn: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn query_sqlite(conn: &Connection, client_id: i64) -> anyhow::Result<Vec<Transaction>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, client_id, amount, category, timestamp, category_name \
-         FROM transactions WHERE client_id = ?1 ORDER BY id",
-    )?;
-    let rows = stmt.query_map(rusqlite::params![client_id], |row| {
-        Ok(Transaction {
-            id: row.get(0)?,
-            client_id: row.get(1)?,
-            amount: row.get::<_, i64>(2)? as u64,
-            category: row.get::<_, i64>(3)? as u64,
-            timestamp: row.get::<_, i64>(4)? as u64,
-            category_name: row.get(5)?,
-        })
-    })?;
-    rows.collect::<rusqlite::Result<Vec<_>>>()
-        .context("query transactions")
-}
-
 // -------------------------------------------------------------------------
 // Supabase backend (raw reqwest → PostgREST)
 // -------------------------------------------------------------------------
 
 /// Row shape returned by PostgREST (JSON integers → i64).
+/// Used by query_aggregate_table_supabase when fetching raw rows.
+#[allow(dead_code)]
 #[derive(Deserialize)]
 struct SupabaseRow {
     id: i64,
@@ -822,184 +657,6 @@ async fn supabase_seed(backend: &DbBackend) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn query_supabase(
-    client: &reqwest::Client,
-    url: &str,
-    key: &str,
-    client_id: i64,
-) -> anyhow::Result<Vec<Transaction>> {
-    let resp = client
-        .get(format!("{}/rest/v1/transactions", url))
-        .header("apikey", key)
-        .bearer_auth(key)
-        .query(&[
-            ("client_id", format!("eq.{}", client_id)),
-            ("order", "id.asc".to_owned()),
-            ("select", "id,client_id,amount,category,timestamp,category_name".to_owned()),
-        ])
-        .send()
-        .await
-        .context("Supabase query failed")?;
-
-    let status = resp.status();
-    if !status.is_success() {
-        let text = resp.text().await.unwrap_or_default();
-        anyhow::bail!("Supabase API error ({}): {}", status, text);
-    }
-
-    let rows: Vec<SupabaseRow> = resp
-        .json()
-        .await
-        .context("deserialize Supabase response")?;
-
-    Ok(rows
-        .into_iter()
-        .map(|r| Transaction {
-            id: r.id,
-            client_id: r.client_id,
-            amount: r.amount as u64,
-            category: r.category as u64,
-            timestamp: r.timestamp as u64,
-            category_name: r.category_name,
-        })
-        .collect())
-}
-
-/// Convert a BN254 field element (Fr) to a decimal string.
-///
-/// Uses `PrimeFieldRepr::write_le` which writes the canonical (non-Montgomery)
-/// little-endian byte representation. This matches the decimal values that
-/// Noir's `Prover.toml` format expects.
-pub fn fr_to_decimal(fr: &Fr) -> String {
-    let mut buf = [0u8; 32];
-    fr.into_repr()
-        .write_le(&mut buf[..])
-        .expect("write_le on fixed 32-byte buffer never fails");
-    BigInt::from_bytes_le(Sign::Plus, &buf).to_string()
-}
-
-fn fr_from_u64(n: u64) -> Fr {
-    use ff_ce::PrimeField;
-    Fr::from_str(&n.to_string()).expect("u64 is always a valid BN254 field element")
-}
-
-/// Compute the 4-level Poseidon commitment to the transaction array.
-///
-/// This is the scalar the bank signs and the circuit verifies. All nodes use
-/// the circomlib-compatible BN254 Poseidon with arity <= 5, matching
-/// `poseidon::poseidon::bn254::hash_N` in the Noir circuit.
-///
-///   L1: hash_3([amount, category, timestamp]) per tx -> 50 hashes
-///   L2: hash_5(5 consecutive L1 hashes)             -> 10 hashes
-///   L3: hash_5(5 consecutive L2 hashes)             -> 2 hashes
-///   L4: hash_2([L3_0, L3_1])                        -> 1 commitment
-pub fn compute_tx_commitment(txns: &[Transaction]) -> anyhow::Result<Fr> {
-    assert_eq!(txns.len(), BATCH_SIZE, "circuit expects exactly {} transactions per batch", BATCH_SIZE);
-    let poseidon = Poseidon::new();
-
-    let h = |inputs: Vec<Fr>| -> anyhow::Result<Fr> {
-        poseidon
-            .hash(inputs)
-            .map_err(|e| anyhow::anyhow!("poseidon hash failed: {}", e))
-    };
-
-    // Level 1: hash_3 per transaction
-    let l1: Vec<Fr> = txns
-        .iter()
-        .map(|tx| {
-            h(vec![
-                fr_from_u64(tx.amount),
-                poseidon_of_string(&tx.category_name)?,
-                fr_from_u64(tx.timestamp),
-            ])
-        })
-        .collect::<anyhow::Result<_>>()?;
-
-    // Level 2: ten groups of 5 L1 hashes -> 10 hashes
-    let l2: Vec<Fr> = l1
-        .chunks(5)
-        .map(|chunk| h(chunk.to_vec()))
-        .collect::<anyhow::Result<_>>()?;
-
-    // Level 3: two groups of 5 L2 hashes -> 2 hashes
-    let l3: Vec<Fr> = l2
-        .chunks(5)
-        .map(|chunk| h(chunk.to_vec()))
-        .collect::<anyhow::Result<_>>()?;
-
-    // Level 4: final hash_2 of the 2 L3 hashes
-    h(l3)
-}
-
-/// Sign the transaction array with the provided BabyJubJub EdDSA key.
-///
-/// Returns all signature components as BN254 decimal strings for Prover.toml.
-#[allow(dead_code)]
-pub fn sign_transactions(txns: &[Transaction], key: &PrivateKey) -> anyhow::Result<SignatureData> {
-    let pub_key = key.public();
-
-    let msg_hash_fr = compute_tx_commitment(txns)?;
-    let msg_hash_dec = fr_to_decimal(&msg_hash_fr);
-    let msg_hash_bigint =
-        BigInt::parse_bytes(msg_hash_dec.as_bytes(), 10).expect("decimal string from fr_to_decimal");
-
-    let sig = key
-        .sign(msg_hash_bigint)
-        .map_err(|e| anyhow::anyhow!("EdDSA sign: {}", e))?;
-
-    Ok(SignatureData {
-        pub_key_x: fr_to_decimal(&pub_key.x),
-        pub_key_y: fr_to_decimal(&pub_key.y),
-        sig_s: sig.s.to_string(),
-        sig_r8_x: fr_to_decimal(&sig.r_b8.x),
-        sig_r8_y: fr_to_decimal(&sig.r_b8.y),
-    })
-}
-
-/// Split transactions into batches of BATCH_SIZE and sign each independently.
-///
-/// Each batch is signed with a fresh EdDSA signature over its own Poseidon
-/// commitment. Returns a vector of (batch_transactions, signature) pairs
-/// ready for `generate_batched_prover_toml`.
-pub fn sign_transaction_batches(
-    txns: &[Transaction],
-    key: &PrivateKey,
-) -> anyhow::Result<Vec<(Vec<Transaction>, SignatureData)>> {
-    anyhow::ensure!(
-        txns.len().is_multiple_of(BATCH_SIZE),
-        "transaction count ({}) must be a multiple of BATCH_SIZE ({})",
-        txns.len(),
-        BATCH_SIZE
-    );
-
-    let pub_key = key.public();
-
-    let mut batches = Vec::with_capacity(txns.len() / BATCH_SIZE);
-
-    for chunk in txns.chunks(BATCH_SIZE) {
-        let msg_hash_fr = compute_tx_commitment(chunk)?;
-        let msg_hash_dec = fr_to_decimal(&msg_hash_fr);
-        let msg_hash_bigint = BigInt::parse_bytes(msg_hash_dec.as_bytes(), 10)
-            .expect("decimal string from fr_to_decimal");
-
-        let sig = key
-            .sign(msg_hash_bigint)
-            .map_err(|e| anyhow::anyhow!("EdDSA sign batch: {}", e))?;
-
-        let sig_data = SignatureData {
-            pub_key_x: fr_to_decimal(&pub_key.x),
-            pub_key_y: fr_to_decimal(&pub_key.y),
-            sig_s: sig.s.to_string(),
-            sig_r8_x: fr_to_decimal(&sig.r_b8.x),
-            sig_r8_y: fr_to_decimal(&sig.r_b8.y),
-        };
-
-        batches.push((chunk.to_vec(), sig_data));
-    }
-
-    Ok(batches)
-}
-
 #[cfg(test)]
 mod auto_flag_tests {
     use super::*;
@@ -1044,25 +701,3 @@ mod auto_flag_tests {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn fr_to_decimal_zero() {
-        let fr = fr_from_u64(0);
-        assert_eq!(fr_to_decimal(&fr), "0");
-    }
-
-    #[test]
-    fn fr_to_decimal_one() {
-        let fr = fr_from_u64(1);
-        assert_eq!(fr_to_decimal(&fr), "1");
-    }
-
-    #[test]
-    fn fr_to_decimal_known_value() {
-        let fr = fr_from_u64(12345);
-        assert_eq!(fr_to_decimal(&fr), "12345");
-    }
-}

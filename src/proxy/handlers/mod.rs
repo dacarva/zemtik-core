@@ -258,23 +258,17 @@ pub(super) async fn handle_passthrough() -> impl IntoResponse {
 /// GET /public-key — unauthenticated. No rate limit implemented (public keys are safe to expose).
 /// TODO: add per-IP rate limiting via governor if abuse is observed.
 ///
-/// Returns the ed25519 manifest signing public key and the BabyJubJub public key.
-/// Both derive from the same `bank_sk` seed via different algorithms.
-///   ed25519_manifest_pub — signs manifest.json in every v3 bundle
-///   babyjubjub_pub_x/y  — used for FastLane attestations (not ZK proofs)
+/// Returns the Ed25519 public key used for FastLane attestation and session signing.
+/// Derives from the same `bank_sk` seed via HKDF ("zemtik-manifest-signing-v1").
 ///
-/// Third-party auditors use this to independently verify bundle signatures without
-/// needing bb or nargo installed. See docs/ZK_CIRCUITS.md#independent-verification.
+/// Third-party auditors use this to independently verify attestation signatures
+/// without needing bb or nargo installed. ZK circuits were removed in v0.25.0.
 pub(super) async fn handle_public_key(State(state): State<Arc<ProxyState>>) -> impl IntoResponse {
-    // Both keys are precomputed at startup to avoid per-request scalar multiplication.
     Json(serde_json::json!({
-        "ed25519_manifest_pub": state.ed25519_manifest_pub_hex,
-        "manifest_key_id": state.manifest_key_id,
-        "babyjubjub_pub_x": state.bjj_pub_x,
-        "babyjubjub_pub_y": state.bjj_pub_y,
+        "ed25519_pub": state.ed25519_manifest_pub_hex,
+        "key_id": state.manifest_key_id,
         "algorithm": "ed25519",
-        "curve": "babyjubjub",
-        "_note": "ed25519_manifest_pub signs bundle manifests. babyjubjub_pub_x/y signs FastLane attestations. Both derive from the same bank_sk root via different algorithms.",
+        "_note": "ed25519_pub signs FastLane attestations and session Merkle roots. BabyJubJub removed in v0.25.0.",
         "created_at": chrono::Utc::now().to_rfc3339()
     }))
 }

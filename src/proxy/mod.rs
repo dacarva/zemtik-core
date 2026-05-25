@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -14,7 +13,7 @@ use tower_http::cors::CorsLayer;
 use uuid::Uuid;
 
 use constant_time_eq::constant_time_eq;
-use crate::config::{AggFn, AppConfig, RewriterConfig, ZemtikMode};
+use crate::config::{AppConfig, RewriterConfig, ZemtikMode};
 use crate::intent::{IntentBackend, IntentError};
 use crate::llm_backend::LlmBackend;
 use crate::provider_registry::ProviderRegistry;
@@ -23,19 +22,15 @@ use crate::types::{
     RequestedMode, RewriteMethod, Route,
     ZemtikErrorCode,
 };
-use crate::{db, intent, intent_embed, keys, prover, receipts, rewriter, router};
+use crate::{db, intent, intent_embed, keys, receipts, rewriter, router};
 use crate::anonymizer::{AnonymizerGrpcClient, Vault, new_vault_store, build_channel, check_sidecar_health, SidecarHealth};
 
 mod state;
 pub(crate) use state::ProxyState;
-#[allow(unused_imports)]
-pub(crate) use state::ZkPipelineResult;
 
 mod lanes;
 pub(crate) use lanes::fast::run_fast_lane_engine;
-pub(crate) use lanes::zk::{run_zk_pipeline, run_avg_pipeline};
 use lanes::fast::handle_fast_lane;
-use lanes::zk::handle_zk_slow_lane;
 use lanes::general::handle_general_lane;
 
 mod ui;
@@ -69,11 +64,6 @@ async fn build_proxy_router_with_state(config: AppConfig) -> anyhow::Result<(Rou
     // Validate sensitivity values
     crate::config::validate_schema_config(config.schema_config.as_ref().unwrap(), false)
         .context("validate schema_config")?;
-
-    // Circuit validation — skipped when skip_circuit_validation=true (Docker / tests without nargo/bb).
-    if !config.skip_circuit_validation {
-        prover::validate_circuit_dir(&config.circuit_dir).context("circuit directory validation")?;
-    }
 
     // D8: hard startup error — rewriter calls OpenAI internally; incompatible with Anthropic/Gemini
     if config.query_rewriter_enabled && (config.llm_provider == "anthropic" || config.llm_provider == "gemini") {
@@ -182,39 +172,15 @@ async fn build_proxy_router_with_state(config: AppConfig) -> anyhow::Result<(Rou
     // Initialize ledger DB (in-memory, seeded) for FastLane reads.
     let ledger_conn = db::init_ledger_sqlite().context("init ledger DB for FastLane")?;
 
-    // Load (or generate) the bank signing key once at startup.
-    let signing_key = keys::load_or_generate_key(&config.keys_dir)
-        .context("load or generate signing key")?;
-    let signing_key_bytes = signing_key.key.to_vec();
+    // Load session signing key context (HKDF-SHA256 over bank_sk seed).
+    // session_signing_key is also used for FastLane Ed25519 attestation.
+    let (session_signing_key, session_signing_key_id, session_signing_key_host, session_signing_key_generated_at) =
+        keys::load_signing_key_context(&config.keys_dir)
+            .context("load session signing key context")?;
 
-    // Derive ed25519 manifest signing key and compute key fingerprint.
-    let (ed25519_manifest_pub_hex, manifest_key_id) = {
-        let seed: [u8; 32] = signing_key_bytes.as_slice().try_into()
-            .context("bank_sk must be exactly 32 bytes")?;
-        let (_, verifying_key) = keys::derive_manifest_signing_keypair(&seed)
-            .context("derive manifest signing keypair at startup")?;
-        let pub_hex = hex::encode(verifying_key.as_bytes());
-        // Fingerprint: SHA-256 of the raw 32-byte public key (not the hex string).
-        // Standard practice: auditors independently compute fingerprint from raw key bytes.
-        let key_id = hex::encode(sha2::Sha256::digest(verifying_key.as_bytes()));
-        (pub_hex, key_id)
-    };
-
-    // Precompute BabyJubJub public key at startup to avoid per-request scalar multiplication
-    // on the GET /public-key endpoint.
-    let (bjj_pub_x, bjj_pub_y) = match babyjubjub_rs::PrivateKey::import(signing_key_bytes.clone()) {
-        Ok(sk) => {
-            let pk = sk.public();
-            (pk.x.to_string(), pk.y.to_string())
-        }
-        Err(e) => {
-            anyhow::bail!("[STARTUP] Failed to derive BabyJubJub public key: {}", e);
-        }
-    };
-
-    let mut pipeline_locks = HashMap::new();
-    pipeline_locks.insert(AggFn::Sum, tokio::sync::Mutex::new(()));
-    pipeline_locks.insert(AggFn::Count, tokio::sync::Mutex::new(()));
+    // Derive manifest key fields from session_signing_key (single key load).
+    let manifest_key_id = session_signing_key_id.clone();
+    let ed25519_manifest_pub_hex = hex::encode(session_signing_key.verifying_key().as_bytes());
 
     // Initialize tunnel-mode-specific fields.
     let (tunnel_semaphore, tunnel_audit_db) = if config.mode == ZemtikMode::Tunnel {
@@ -273,11 +239,6 @@ async fn build_proxy_router_with_state(config: AppConfig) -> anyhow::Result<(Rou
         ProviderRegistry::build(&config, http_client)?
     };
 
-    // Load session signing key context (DRY: uses shared keys::load_signing_key_context).
-    let (session_signing_key, session_signing_key_id, session_signing_key_host, session_signing_key_generated_at) =
-        keys::load_signing_key_context(&config.keys_dir)
-            .context("load session signing key context")?;
-
     // Open a second connection to the same receipts.db for session leaf/receipt writes.
     // SQLite allows multiple connections; the v11 migration has already created the tables.
     // Enable WAL mode so concurrent writes (expiry task + request handlers) don't
@@ -290,12 +251,9 @@ async fn build_proxy_router_with_state(config: AppConfig) -> anyhow::Result<(Rou
 
     let state = Arc::new(ProxyState {
         http_client: reqwest::Client::new(),
-        pipeline_locks,
-        avg_pipeline_lock: tokio::sync::Mutex::new(()),
         receipts_db: std::sync::Mutex::new(receipts_conn),
         ledger_db: std::sync::Mutex::new(ledger_conn),
         config: Arc::clone(&config),
-        signing_key_bytes,
         schema_config_hash,
         intent_backend,
         llm_backend,
@@ -310,8 +268,6 @@ async fn build_proxy_router_with_state(config: AppConfig) -> anyhow::Result<(Rou
         general_max_rpm: config.general_max_rpm,
         ed25519_manifest_pub_hex,
         manifest_key_id,
-        bjj_pub_x,
-        bjj_pub_y,
         public_url: config.public_url.clone(),
         vault_store: new_vault_store(),
         anonymizer_client: if config.anonymizer_enabled {
@@ -1021,7 +977,6 @@ async fn handle_chat_completions(
                     }
                     return match route {
                         Route::FastLane => handle_fast_lane(state, body, api_key, request_hash, prompt_hash, resolved, effective_client_id, total_start, anonymizer_vault.clone(), anonymizer_meta.clone()).await,
-                        Route::ZkSlowLane => handle_zk_slow_lane(state, body, headers, api_key, request_hash, prompt_hash, prompt.clone(), resolved, effective_client_id, total_start, anonymizer_vault.clone(), anonymizer_meta.clone()).await,
                         Route::GeneralLane => unreachable!("decide_route never returns GeneralLane"),
                     };
                 }
@@ -1077,7 +1032,6 @@ async fn handle_chat_completions(
                                 }
                                 return match route {
                                     Route::FastLane => handle_fast_lane(state, body, api_key, request_hash, prompt_hash, r, effective_client_id, total_start, anonymizer_vault.clone(), anonymizer_meta.clone()).await,
-                                    Route::ZkSlowLane => handle_zk_slow_lane(state, body, headers, api_key, request_hash, prompt_hash, prompt.clone(), r, effective_client_id, total_start, anonymizer_vault.clone(), anonymizer_meta.clone()).await,
                                     Route::GeneralLane => unreachable!("decide_route never returns GeneralLane"),
                                 };
                             }
@@ -1190,12 +1144,9 @@ async fn handle_chat_completions(
         Route::FastLane => {
             handle_fast_lane(state, body, api_key, request_hash, prompt_hash, intent_result, effective_client_id, total_start, anonymizer_vault.clone(), anonymizer_meta.clone()).await
         }
-        Route::ZkSlowLane => {
-            handle_zk_slow_lane(state, body, headers, api_key, request_hash, prompt_hash, prompt, intent_result, effective_client_id, total_start, anonymizer_vault.clone(), anonymizer_meta.clone()).await
-        }
         Route::GeneralLane => {
             // GeneralLane variant is never produced by decide_route (it only returns
-            // FastLane or ZkSlowLane for successfully resolved intents). Handled defensively.
+            // FastLane for successfully resolved intents). Handled defensively.
             handle_general_lane(state, body, api_key, prompt, prompt_hash, None, total_start, anonymizer_vault.clone(), anonymizer_meta.clone()).await
         }
     }
@@ -1395,6 +1346,7 @@ pub(crate) async fn stream_openai_passthrough(
 // Error type: typed variants for 500 (Internal) and 504 (Timeout)
 // ---------------------------------------------------------------------------
 
+#[allow(dead_code)] // Timeout and UnprocessableEntity constructed only in tests
 pub(crate) enum ProxyError {
     Internal(anyhow::Error),
     Timeout(String),

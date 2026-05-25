@@ -3,7 +3,30 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::types::{OpenAiRequestLog, OpenAiResult, TokenUsage};
+// Types local to the CLI OpenAI helper (removed from types.rs in v0.25.0).
+#[derive(Debug)]
+pub struct OpenAiResult {
+    pub content: String,
+    pub model: String,
+    pub usage: TokenUsage,
+    pub request_log: OpenAiRequestLog,
+    pub outgoing_request_hash: String,
+}
+
+#[derive(Debug)]
+pub struct TokenUsage {
+    pub prompt_tokens: u32,
+    pub completion_tokens: u32,
+    pub total_tokens: u32,
+}
+
+#[derive(Debug)]
+pub struct OpenAiRequestLog {
+    pub model: String,
+    pub system_prompt: String,
+    pub user_message: String,
+    pub max_completion_tokens: u32,
+}
 
 const OPENAI_BASE_URL: &str = "https://api.openai.com";
 const MODEL: &str = "gpt-5.4-nano";

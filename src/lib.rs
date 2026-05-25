@@ -1,8 +1,6 @@
 // ── Internal modules (not part of the stable public API) ────────────────────
-#[doc(hidden)] pub mod audit;
 #[doc(hidden)] pub mod llm_backend;
 #[doc(hidden)] pub mod provider_registry;
-#[doc(hidden)] pub mod bundle;
 #[doc(hidden)] pub mod db;
 #[doc(hidden)] pub mod engine_fast;
 #[doc(hidden)] pub mod evidence;
@@ -10,7 +8,6 @@
 #[doc(hidden)] pub mod intent_embed;
 #[doc(hidden)] pub mod keys;
 #[doc(hidden)] pub mod openai;
-#[doc(hidden)] pub mod prover;
 #[doc(hidden)] pub mod tunnel;
 #[doc(hidden)] pub mod mcp_auth;
 #[doc(hidden)] pub mod mcp_proxy;
@@ -42,7 +39,7 @@ pub use config::load_from_sources;
 
 /// Core result and evidence types.
 pub use types::{
-    EvidencePack, IntentResult, Route, AuditRecord, Transaction,
+    EvidencePack, IntentResult, Route, Transaction,
     TunnelAuditRecord, McpAuditRecord, EngineResult, FastLaneResult,
 };
 

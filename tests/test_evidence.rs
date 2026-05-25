@@ -59,86 +59,33 @@ fn test_fast_lane_human_summary_non_empty() {
         ev.row_count, 10,
         "row_count in pack should match evidence_summary row_count"
     );
+    // v0.25.0: checks_performed uses ed25519_attestation (BabyJubJub removed)
     assert_eq!(
         ev.checks_performed,
         vec![
             "intent_classification",
             "schema_sensitivity_check",
             "aggregate_only_enforcement",
-            "babyjubjub_attestation",
+            "ed25519_attestation",
         ],
         "checks_performed mismatch for fast_lane"
     );
 }
 
+/// ZkSlowLane was removed in v0.25.0 — evidence_summary only accepts "fast_lane".
+/// This test confirms the fast_lane variant produces Ed25519 checks (not BabyJubJub).
 #[test]
-fn test_zk_slow_lane_human_summary_non_empty() {
-    let (human_summary, checks_performed) =
-        evidence_summary("zk_slow_lane", "transactions", "COUNT", 250);
-    assert!(
-        human_summary.contains("transactions"),
-        "human_summary should contain table name, got: {:?}",
-        human_summary
-    );
-    assert!(
-        human_summary.contains("250 rows"),
-        "human_summary should contain row count, got: {:?}",
-        human_summary
-    );
-    assert_eq!(
-        checks_performed,
-        vec![
-            "intent_classification",
-            "schema_sensitivity_check",
-            "babyjubjub_signing",
-            "poseidon_commitment",
-            "ultrahonk_proof",
-            "bb_verify_local",
-        ],
-        "checks_performed mismatch for zk_slow_lane"
-    );
+fn test_evidence_version_is_3() {
+    let ev = make_ev(None);
+    assert_eq!(ev.evidence_version, 3, "v0.25.0 packs must use evidence_version=3 (Ed25519)");
 }
 
 #[test]
-fn test_zk_slow_lane_avg_human_summary_uppercase() {
-    // Regression: ISSUE-001 — AggFn::as_str() returns "AVG" (uppercase) but the original
-    // match guard used agg_fn == "avg" (lowercase), causing the AVG arm to never trigger
-    // in production. Found by /qa on 2026-04-16.
-    // Report: .gstack/qa-reports/qa-report-zemtik-core-2026-04-16.md
-    let (summary, checks) = evidence_summary("zk_slow_lane", "deals", "AVG", 50);
-    assert!(
-        summary.contains("two sequential zero-knowledge circuits"),
-        "uppercase AVG should still hit the AVG composite arm, got: {:?}",
-        summary
-    );
-    assert_eq!(checks.len(), 11, "uppercase AVG should produce 11 checks, got: {:?}", checks);
-    assert_eq!(checks[10], "babyjubjub_attestation", "last check should be division attestation");
-}
-
-#[test]
-fn test_zk_slow_lane_avg_human_summary() {
-    let (summary, checks) = evidence_summary("zk_slow_lane", "deals", "avg", 50);
-    assert!(
-        summary.contains("deals"),
-        "AVG summary should contain table name, got: {:?}",
-        summary
-    );
-    assert!(
-        summary.contains("50 rows"),
-        "AVG summary should contain row count, got: {:?}",
-        summary
-    );
-    assert!(
-        summary.contains("AVG"),
-        "AVG summary should mention AVG, got: {:?}",
-        summary
-    );
-    assert!(
-        summary.contains("two sequential zero-knowledge circuits"),
-        "AVG summary should describe composite nature, got: {:?}",
-        summary
-    );
-    assert_eq!(checks.len(), 11, "AVG checks_performed should have 11 entries, got: {:?}", checks);
+fn test_fast_lane_checks_performed_ed25519() {
+    let (_, checks) = evidence_summary("fast_lane", "aws_spend", "COUNT", 5);
+    assert_eq!(checks.len(), 4, "FastLane must have exactly 4 checks");
     assert_eq!(checks[0], "intent_classification");
-    assert_eq!(checks[10], "babyjubjub_attestation", "last check should be division attestation");
+    assert_eq!(checks[1], "schema_sensitivity_check");
+    assert_eq!(checks[2], "aggregate_only_enforcement");
+    assert_eq!(checks[3], "ed25519_attestation", "v0.25.0: Ed25519, not BabyJubJub");
 }

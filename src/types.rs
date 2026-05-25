@@ -1,4 +1,3 @@
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 // ---------------------------------------------------------------------------
@@ -60,206 +59,6 @@ pub struct Transaction {
     pub timestamp: u64,
 }
 
-/// Batch of transactions fetched from the DB for ZK pipeline use.
-/// Contains the actual (pre-padding) row count for audit transparency.
-#[derive(Debug)]
-pub struct TransactionBatch {
-    /// Exactly 500 transactions, padded with dummy sentinels if actual_row_count < 500.
-    pub transactions: Vec<Transaction>,
-    /// Number of real (non-dummy) rows returned by the DB query.
-    pub actual_row_count: usize,
-}
-
-/// Query parameters that define which spend to aggregate.
-#[derive(Debug, Clone, Serialize)]
-pub struct QueryParams {
-    pub client_id: i64,
-    /// Poseidon BN254 hash of the table name, as decimal string.
-    /// Pre-serialized once at the proxy call site.
-    pub target_category_hash: String,
-    /// Human-readable category name (e.g. "aws_spend") for display.
-    pub category_name: String,
-    pub start_time: u64,
-    pub end_time: u64,
-}
-
-/// BabyJubJub EdDSA signature data with all field elements serialized as
-/// BN254 decimal strings, ready for Prover.toml injection.
-#[derive(Debug)]
-pub struct SignatureData {
-    pub pub_key_x: String,
-    pub pub_key_y: String,
-    pub sig_s: String,
-    pub sig_r8_x: String,
-    pub sig_r8_y: String,
-}
-
-// ---------------------------------------------------------------------------
-// Audit types
-// ---------------------------------------------------------------------------
-
-#[derive(Serialize)]
-pub struct AuditRecord {
-    pub timestamp: String,
-    pub bundle_id: Option<String>,
-    pub pipeline: PipelineInfo,
-    pub zk_proof: ZkProofLog,
-    pub openai_request: OpenAiRequestLog,
-    pub openai_response: OpenAiResponseLog,
-    pub privacy_attestation: PrivacyAttestation,
-    pub total_elapsed_secs: f32,
-}
-
-/// The raw ZK proof artifacts an auditor can use to independently verify
-/// the computation with `bb verify -s ultra_honk -p <proof> -k <vk>`.
-#[derive(Serialize)]
-pub struct ZkProofLog {
-    /// Hex-encoded UltraHonk proof bytes. `None` when the local CRS is
-    /// insufficient for full proof generation; nargo execute still verifies
-    /// all constraints in that case.
-    pub proof_hex: Option<String>,
-    /// Hex-encoded verification key corresponding to this circuit compilation.
-    pub verification_key_hex: Option<String>,
-    /// Public inputs committed to by the proof.
-    pub public_inputs: ZkPublicInputs,
-    /// True only when a full proof was generated AND independently verified.
-    pub fully_verifiable: bool,
-}
-
-#[derive(Serialize)]
-pub struct PipelineInfo {
-    pub total_transaction_count: usize,
-    pub batch_count: usize,
-    pub batch_size: usize,
-    pub proof_scheme: String,
-    pub client_id: i64,
-    pub query: QueryParams,
-    pub zk_aggregate: u64,
-    pub proof_status: String,
-    pub circuit_execution_secs: f32,
-}
-
-#[derive(Serialize)]
-#[derive(Debug)]
-pub struct OpenAiRequestLog {
-    pub model: String,
-    pub system_prompt: String,
-    pub user_message: String,
-    pub max_completion_tokens: u32,
-}
-
-#[derive(Serialize)]
-pub struct OpenAiResponseLog {
-    pub content: String,
-    pub model: String,
-    pub usage: TokenUsage,
-}
-
-#[derive(Serialize)]
-#[derive(Debug)]
-pub struct TokenUsage {
-    pub prompt_tokens: u32,
-    pub completion_tokens: u32,
-    pub total_tokens: u32,
-}
-
-/// The public inputs visible to anyone holding the proof.
-#[derive(Serialize)]
-pub struct ZkPublicInputs {
-    /// Poseidon BN254 hash of the queried table name, as decimal string.
-    pub target_category_hash: String,
-    /// Human-readable category name for auditors (the 77-digit hash is not user-friendly).
-    pub category_name: String,
-    pub start_time: u64,
-    pub end_time: u64,
-    pub bank_pub_key_x: String,
-    pub bank_pub_key_y: String,
-    pub verified_aggregate: u64,
-}
-
-#[derive(Serialize)]
-pub struct PrivacyAttestation {
-    pub raw_rows_transmitted: u32,
-    pub fields_transmitted: Vec<String>,
-}
-
-impl AuditRecord {
-    /// Build a complete AuditRecord, deduplicating construction across CLI and proxy modes.
-    #[allow(clippy::too_many_arguments)]
-    pub fn build(
-        bundle_id: Option<String>,
-        txns_len: usize,
-        batch_count: usize,
-        batch_size: usize,
-        params: &QueryParams,
-        aggregate: u64,
-        proof_status: String,
-        circuit_execution_secs: f32,
-        sig: &SignatureData,
-        proof_hex: Option<String>,
-        vk_hex: Option<String>,
-        fully_verifiable: bool,
-        openai_request: OpenAiRequestLog,
-        openai_response: OpenAiResponseLog,
-        total_elapsed_secs: f32,
-    ) -> Self {
-        AuditRecord {
-            timestamp: Utc::now().to_rfc3339(),
-            bundle_id,
-            pipeline: PipelineInfo {
-                total_transaction_count: txns_len,
-                batch_count,
-                batch_size,
-                proof_scheme: "ultra_honk".to_owned(),
-                client_id: params.client_id,
-                query: params.clone(),
-                zk_aggregate: aggregate,
-                proof_status,
-                circuit_execution_secs,
-            },
-            zk_proof: ZkProofLog {
-                proof_hex,
-                verification_key_hex: vk_hex,
-                public_inputs: ZkPublicInputs {
-                    target_category_hash: params.target_category_hash.clone(),
-                    category_name: params.category_name.clone(),
-                    start_time: params.start_time,
-                    end_time: params.end_time,
-                    bank_pub_key_x: sig.pub_key_x.clone(),
-                    bank_pub_key_y: sig.pub_key_y.clone(),
-                    verified_aggregate: aggregate,
-                },
-                fully_verifiable,
-            },
-            openai_request,
-            openai_response,
-            privacy_attestation: PrivacyAttestation {
-                raw_rows_transmitted: 0,
-                fields_transmitted: vec![
-                    "category".to_owned(),
-                    "total_spend_usd".to_owned(),
-                    "period_start".to_owned(),
-                    "period_end".to_owned(),
-                    "data_provenance".to_owned(),
-                    "raw_data_transmitted".to_owned(),
-                ],
-            },
-            total_elapsed_secs,
-        }
-    }
-}
-
-/// Enriched result returned by `query_openai`, carrying both the advisory
-/// text and the data needed to build the audit record.
-#[derive(Debug)]
-pub struct OpenAiResult {
-    pub content: String,
-    pub model: String,
-    pub usage: TokenUsage,
-    pub request_log: OpenAiRequestLog,
-    /// SHA-256 of the serialized JSON request body sent to the LLM.
-    pub outgoing_request_hash: String,
-}
 
 // ---------------------------------------------------------------------------
 // Routing engine types
@@ -301,10 +100,10 @@ pub struct IntentResult {
     pub rewrite_method: Option<RewriteMethod>,
 }
 
-/// Routing decision: fast BabyJubJub attestation vs. full ZK proof vs. general passthrough.
+/// Routing decision: FastLane attestation vs. general passthrough.
+/// ZkSlowLane was removed in v0.25.0; all routes now use FastLane (Ed25519 attestation).
 pub enum Route {
     FastLane,
-    ZkSlowLane,
     GeneralLane,
 }
 
@@ -392,6 +191,16 @@ pub struct EvidencePack {
     /// Defaults to "openai" for legacy rows deserialized from historical JSON.
     #[serde(default = "default_llm_provider")]
     pub llm_provider: String,
+    /// Evidence pack schema version.
+    /// 1 = legacy pre-structured packs, 2 = BabyJubJub attestation (v0.7–v0.24),
+    /// 3 = Ed25519 attestation (v0.25.0+).
+    /// Defaults to 2 for old JSON without this field.
+    #[serde(default = "default_evidence_version")]
+    pub evidence_version: u8,
+}
+
+fn default_evidence_version() -> u8 {
+    2
 }
 
 // ---------------------------------------------------------------------------

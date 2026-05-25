@@ -24,7 +24,7 @@ pub(crate) struct FastLaneEngineOutput {
     pub(crate) metric_label: String,
 }
 
-/// Run the FastLane engine (DB aggregate → BabyJubJub attestation).
+/// Run the FastLane engine (DB aggregate → Ed25519 attestation).
 /// Extracted from handle_fast_lane so tunnel.rs can call the engine without the HTTP layer.
 pub(crate) async fn run_fast_lane_engine(
     state: &Arc<ProxyState>,
@@ -34,7 +34,6 @@ pub(crate) async fn run_fast_lane_engine(
     let category_name = intent.category_name.clone();
     let start = intent.start_unix_secs;
     let end = intent.end_unix_secs;
-    let key_bytes = state.signing_key_bytes.clone();
     let client_id = effective_client_id;
     let table = intent.table.clone();
 
@@ -68,16 +67,14 @@ pub(crate) async fn run_fast_lane_engine(
         .await
         .map_err(ProxyError::Internal)?;
 
-        let key_bytes2 = key_bytes.clone();
+        let signing_key2 = state.session_signing_key.clone();
         let category_name2 = category_name.clone();
         let table_key2 = table.clone();
         let table_config2 = table_config.clone();
         tokio::task::spawn_blocking(move || {
-            let signing_key = db::PrivateKey::import(key_bytes2)
-                .map_err(|e| anyhow::anyhow!("import signing key: {}", e))?;
             Ok::<EngineResult, anyhow::Error>(
                 engine_fast::attest_fast_lane(
-                    &signing_key, client_id, &table_key2, &table_config2,
+                    &signing_key2, client_id, &table_key2, &table_config2,
                     &category_name2, aggregate, row_count, start, end,
                     chrono::Utc::now().timestamp(),
                 )
@@ -88,6 +85,7 @@ pub(crate) async fn run_fast_lane_engine(
         .map_err(ProxyError::Internal)?
     } else {
         let state2 = Arc::clone(state);
+        let signing_key_blocking = state.session_signing_key.clone();
         let category_name_blocking = category_name.clone();
         let table_key_blocking = table.clone();
         let table_config_blocking = table_config.clone();
@@ -95,11 +93,9 @@ pub(crate) async fn run_fast_lane_engine(
             let guard = state2.ledger_db
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let signing_key = db::PrivateKey::import(key_bytes)
-                .map_err(|e| anyhow::anyhow!("import signing key: {}", e))?;
             Ok::<EngineResult, anyhow::Error>(
                 engine_fast::run_fast_lane(
-                    &guard, &signing_key, client_id,
+                    &guard, &signing_key_blocking, client_id,
                     &table_key_blocking, table_config_blocking,
                     &category_name_blocking, start, end,
                 )
