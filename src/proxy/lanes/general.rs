@@ -178,7 +178,6 @@ pub(in crate::proxy) async fn handle_general_lane(
 
     let mut zemtik_meta = serde_json::json!({
         "engine_used": "general_lane",
-        "zk_coverage": "none",
         "reason": reason,
         "receipt_id": receipt_id,
         "provider": provider,
@@ -338,7 +337,6 @@ pub(in crate::proxy) async fn handle_general_lane(
     {
         let mut evidence = serde_json::json!({
             "engine_used": "general_lane",
-            "zk_coverage": "none",
             "reason": zemtik_meta.get("reason"),
             "provider": zemtik_meta.get("provider"),
             "endpoint": &endpoint,  // server-side only — not in client-visible zemtik_meta
