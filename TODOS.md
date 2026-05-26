@@ -21,10 +21,7 @@ These 6 items were NOT DONE in the v0.25.0 plan and deferred to a follow-up PR.
 ### ~~P3 — GitHub Release v0.25.0: "v0.25.0 — BSL 1.1 + ZK SlowLane Deprecation"~~ DONE in chore/delete-vendor-eddsa (2026-05-26)
 
 ### ~~P2 — Test: evidence_version serde backward compat (missing field → 2)~~ DONE in chore/delete-vendor-eddsa (2026-05-26)
-- **What:** Add a unit test to `tests/test_evidence.rs` that deserializes an `EvidencePack` JSON object **without** the `evidence_version` field and asserts the deserialized value equals `2` (the serde default).
-- **Why:** The `default_evidence_version()` function's behavior is critical for reading legacy DB receipts. No test currently exercises the "missing field deserializes as 2" path.
-- **Effort:** XS (CC: ~5min)
-- **Priority:** P2
+- Added `test_evidence_version_backward_compat_default` in `tests/test_evidence.rs`: deserializes an `EvidencePack` JSON without the `evidence_version` field and asserts default = 2 via `default_evidence_version()`.
 
 ### P2 — Docs: update BabyJubJub/ZK references to Ed25519 across docs/ (found by /ship docs scan, 2026-05-26)
 - **What:** Many docs still describe BabyJubJub attestation as the current signing mechanism and reference nargo/bb/Noir/ZK proofs as active. Key files:
