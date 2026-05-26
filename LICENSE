@@ -1,18 +1,30 @@
 BUSL-1.1
 
-Copyright (c) 2026 Zemtik Contributors
+The Licensed Work is © 2026 David Carvajal
 
-License text copyright © 2024 MariaDB plc, All Rights Reserved. “Business Source License” is a trademark of MariaDB plc.
+License text copyright © 2024 MariaDB plc, All Rights Reserved. "Business Source License" is a trademark of MariaDB plc.
 
 Business Source License 1.1
 
 Parameters
 
-Licensor:             Zemtik Contributors
+Licensor:             David Carvajal / Zemtik
 Licensed Work:        zemtik-core
-Additional Use Grant: You may use the Licensed Work in a non-production environment for evaluation, development, and testing without a commercial license. Production use pricing is defined at zemtik.com/pricing.
-Change Date:          May 25, 2030
+Additional Use Grant: You may use the Licensed Work in production for your own
+                      internal business operations. System integrators and
+                      value-added resellers may deploy the Licensed Work on
+                      behalf of end customers, provided each such end customer
+                      has a valid Zemtik commercial subscription covering the
+                      features being deployed. Zemtik publishes current
+                      subscription tiers and scope at zemtik.com/pricing; the
+                      deploying SI is responsible for verifying that each end
+                      customer's active subscription covers the features being
+                      deployed.
+Change Date:          2030-05-25
 Change License:       Apache License, Version 2.0
+
+For information about alternative licensing arrangements for the Licensed Work,
+please contact david@zemtik.com.
 
 TERMS
 
@@ -28,7 +40,11 @@ You must conspicuously display this License on each original or modified copy of
 
 Any use of the Licensed Work in violation of this License will automatically terminate your rights under this License for the current and all other versions of the Licensed Work.
 
-This License does not grant you any right in any trademark or logo of Licensor or its affiliates (provided that you may use a trademark or logo of Licensor as expressly required by this License).TO THE EXTENT PERMITTED BY APPLICABLE LAW, THE LICENSED WORK IS PROVIDED ON AN “AS IS” BASIS. LICENSOR HEREBY DISCLAIMS ALL WARRANTIES AND CONDITIONS, EXPRESS OR IMPLIED, INCLUDING (WITHOUT LIMITATION) WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, NON-INFRINGEMENT, AND TITLE. MariaDB hereby grants you permission to use this License’s text to license your works, and to refer to it using the trademark “Business Source License”, as long as you comply with the Covenants of Licensor below.
+This License does not grant you any right in any trademark or logo of Licensor or its affiliates (provided that you may use a trademark or logo of Licensor as expressly required by this License).
+
+TO THE EXTENT PERMITTED BY APPLICABLE LAW, THE LICENSED WORK IS PROVIDED ON AN "AS IS" BASIS. LICENSOR HEREBY DISCLAIMS ALL WARRANTIES AND CONDITIONS, EXPRESS OR IMPLIED, INCLUDING (WITHOUT LIMITATION) WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, NON-INFRINGEMENT, AND TITLE.
+
+MariaDB hereby grants you permission to use this License's text to license your works, and to refer to it using the trademark "Business Source License", as long as you comply with the Covenants of Licensor below.
 
 Covenants of Licensor
 

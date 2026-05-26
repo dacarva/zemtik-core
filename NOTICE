@@ -1,8 +1,14 @@
 zemtik-core
-Copyright (c) 2026 Zemtik Contributors
+Copyright (c) 2026 David Carvajal
 
-This product is licensed under the Business Source License 1.1 (BUSL-1.1).
-See the LICENSE file for the full license terms.
+The MIT License applies to versions 0.1 through 0.24.0 only. Starting with
+version 0.25.0, zemtik-core is distributed under the Business Source License
+1.1 (BUSL-1.1). See the LICENSE file for full terms.
+
+The Licensed Work will become available under the Apache License, Version 2.0,
+on 2030-05-25.
+
+-------------------------------------------------------------------------------
 
 This software includes components from the following open-source projects,
 each governed by their own license terms:

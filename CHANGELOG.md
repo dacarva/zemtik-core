@@ -6,10 +6,13 @@ All notable changes to this project will be documented in this file.
 
 ### License change
 
-- **BUSL-1.1**: zemtik-core is now released under the Business Source License 1.1.
-  Production use requires a commercial license; non-production use is free.
-  The license converts to Apache-2.0 four years after each release date.
-  See `LICENSE` for the full terms and the Additional Use Grant.
+- **BUSL-1.1**: zemtik-core v0.25.0+ is released under the Business Source License 1.1.
+  Internal self-hosted production use is permitted under the Additional Use Grant.
+  System integrators may deploy on behalf of end customers with a valid Zemtik
+  commercial subscription. Offering zemtik-core as a managed service to third parties
+  requires a commercial license. The license converts to Apache 2.0 on 2030-05-25.
+  See [`LICENSE`](LICENSE) for full terms and [`docs/LICENSING.md`](docs/LICENSING.md)
+  for a plain-language FAQ. Versions 0.1–0.24 remain MIT-licensed.
 
 ### Breaking changes
 
