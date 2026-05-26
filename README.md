@@ -3,7 +3,7 @@
 > **License change — v0.25.0:** zemtik-core is now distributed under [BUSL-1.1](LICENSE).
 > Internal self-hosted use and SI deployments (with Zemtik subscription) remain free.
 > Versions 0.1–0.24 remain MIT-licensed. See [docs/LICENSING.md](docs/LICENSING.md) for details.
-
+>
 > A Rust proxy that keeps sensitive data out of LLM API calls — two ways: (1) for structured database queries, it computes an aggregate locally and sends only the proven number; (2) for documents and conversations, it tokenizes PII before the prompt leaves the host. Neither raw rows nor raw personal identifiers ever reach the model.
 
 Every enterprise that queries an LLM with internal data creates a **shadow copy** of proprietary records on third-party infrastructure. For financial institutions, healthcare providers, and legal teams, this is a legal problem. Raw transaction rows cannot leave a regulated perimeter. Patient names, tax IDs, and contract parties cannot appear in a cloud LLM's context window.

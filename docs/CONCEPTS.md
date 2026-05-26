@@ -208,33 +208,31 @@ ZEMTIK_ANONYMIZER_ENABLED=true?
 
 ## Receipts: two distinct concepts
 
-The word "receipt" refers to two unrelated features in zemtik. They share no code, no database file, and no HTTP routes.
+> **Note (v0.24.0+):** `ZEMTIK_MODE=receipt` was removed in v0.24.0. Merkle session receipts are now always-on in the standard proxy — every request through `zemtik proxy` automatically generates a signed Merkle leaf. The separate receipt sidecar on `:4002` and its routes (`GET /receipt/latest`, `GET /receipt/status`) no longer exist.
 
-|   | ZK compliance receipt | Merkle session receipt |
+The word "receipt" historically referred to two unrelated features in zemtik. For reference:
+
+|   | FastLane compliance receipt (current) | Merkle session receipt (current) |
 |---|---|---|
-| **Mode** | `ZEMTIK_MODE=standard` (default) | `ZEMTIK_MODE=receipt` |
-| **Routes** | `GET /receipts`, `GET /verify/{id}` | `GET /receipt/latest`, `GET /receipt/status` |
-| **Port (docker compose)** | `:4000` | `:4002` |
-| **SQLite file** | `receipts.db` | `session_receipts.db` |
-| **Unit of work** | One data query (intent → aggregate → ZK proof or FastLane signature) | One LLM API call (request + response hashed as a Merkle leaf) |
+| **Mode** | `ZEMTIK_MODE=standard` (default, the only mode) | Always-on within standard proxy (v0.24.0+) |
+| **Routes** | `GET /receipts`, `GET /verify/{id}` | N/A — recorded automatically per request |
+| **Port** | `:4000` | `:4000` (same proxy) |
+| **SQLite file** | `receipts.db` | `receipts.db` (v11 adds `session_receipts` + `session_leaves` tables) |
+| **Unit of work** | One data query (intent → aggregate → FastLane signature) | One LLM API call (request + response hashed as a Merkle leaf) |
 | **What it certifies** | The answer to a structured data query was computed without exfiltrating raw rows | A stream of LLM calls during a session was recorded without modification |
 | **Signed with** | Ed25519 (RFC 8032, FastLane, signing_version 3) | Ed25519 (session-level, covers the Merkle root) |
 
 ```text
-Standard proxy mode (:4000)           Receipt mode (:4002)
-─────────────────────────────────      ─────────────────────────────────
-POST /v1/chat/completions              POST /v1/messages
-  → FastLane (ZK SlowLane removed v0.25.0)  → tee_and_record (Anthropic leaf)
-  → Ed25519 attestation               POST /v1/chat/completions
-  → receipts.db                         → tee_and_record (OpenAI leaf)
-GET /receipts   → HTML list                    ↓
-GET /verify/{id} → proof bundle        Merkle tree per session
-                                       session_receipts.db
-                                      GET /receipt/latest  → JSON receipt
-                                      GET /receipt/status  → live counts
+Standard proxy mode (:4000) — v0.24.0+
+─────────────────────────────────────────────────────────
+POST /v1/chat/completions
+  → FastLane (Ed25519 attestation)
+  → receipts.db  (compliance receipt row + session Merkle leaf)
+GET /receipts         → HTML receipt list
+GET /verify/{id}      → receipt detail
 ```
 
-If you need both features simultaneously — ZK compliance receipts for data queries AND Merkle session receipts for LLM call logging — run `docker compose up` which starts both services in parallel.
+> **Historical (v0.1–v0.23):** `ZEMTIK_MODE=receipt` ran a separate sidecar on `:4002` with `session_receipts.db`, `GET /receipt/latest`, and `GET /receipt/status`. This mode was removed in v0.24.0 — `docker compose` no longer starts a second service on `:4002`.
 
 ---
 

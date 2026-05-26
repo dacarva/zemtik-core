@@ -589,9 +589,7 @@ If the deterministic pass cannot determine the table or time, the rewriter falls
 
 ## Step 6 — Try a critical table
 
-> **ZK SlowLane removed in v0.25.0.** The examples below are historical. `sensitivity="critical"` tables now route to FastLane. All queries return Ed25519-attested FastLane responses.
-
-Query payroll (sensitivity = `critical`) — in v0.24 and earlier, this would invoke the ZK slow lane. In v0.25.0+, it routes to FastLane with Ed25519 attestation.
+`sensitivity="critical"` tables route to FastLane (ZK SlowLane removed in v0.25.0). The response is identical in shape to a `low`-sensitivity query — Ed25519-attested with `attestation_hash`.
 
 ```bash
 curl http://localhost:4000/v1/chat/completions \
@@ -603,23 +601,26 @@ curl http://localhost:4000/v1/chat/completions \
   }'
 ```
 
-This time the proxy runs the full ZK pipeline. The response includes:
+Response `evidence` field:
 
 ```json
 "evidence": {
-  "engine": "ZkSlowLane",
-  "proof_hash": "7b2c...",
-  "data_exfiltrated": 0
+  "evidence_version": 3,
+  "engine": "FastLane",
+  "attestation_hash": "a3f8...",
+  "signing_version": 3,
+  "data_exfiltrated": 0,
+  "checks_performed": ["intent_classification", "schema_sensitivity_check", "aggregate_only_enforcement", "ed25519_attestation"]
 }
 ```
 
-The server terminal shows the ZK pipeline stages. Expect ~17–20s for proof generation.
+> **Historical (v0.24 and earlier):** Critical tables routed to the ZK SlowLane and returned `"engine": "ZkSlowLane"` with a `proof_hash` and UltraHonk proof bundle. Expect ~17–20s for proof generation. The ZK pipeline was removed in v0.25.0.
 
 ---
 
-## Step 6.5 — Try COUNT and AVG on critical tables
+## Step 6.5 — Try COUNT on critical tables
 
-The ZK SlowLane now supports COUNT and AVG aggregations, not just SUM. Add these entries to your `~/.zemtik/schema_config.json` under `"tables"`:
+FastLane supports SUM and COUNT aggregations. AVG was removed in v0.25.0 (causes startup Exit 1). Add these entries to your `~/.zemtik/schema_config.json` under `"tables"`:
 
 > **Note on `timestamp_column`:** The engine compares timestamps as UNIX epoch seconds (`u64`). Ensure the column in your database stores epoch seconds, not human-readable date strings. If your table uses a date column, add a computed column or view that converts it (e.g. `EXTRACT(EPOCH FROM hire_date)::bigint`).
 
@@ -639,21 +640,6 @@ The ZK SlowLane now supports COUNT and AVG aggregations, not just SUM. Add these
     "What is the headcount for this quarter?"
   ]
 },
-"avg_deal_size": {
-  "sensitivity": "critical",
-  "description": "ZK-verified average M&A deal size.",
-  "physical_table": "transactions",
-  "value_column": "amount",
-  "timestamp_column": "timestamp",
-  "category_column": "category_name",
-  "agg_fn": "AVG",
-  "metric_label": "avg_deal_value_usd",
-  "skip_client_id_filter": false,
-  "example_prompts": [
-    "What was the average deal size last quarter?",
-    "Show me average transaction value for Q1 2024"
-  ]
-}
 ```
 
 Restart the proxy (`Ctrl+C`, then `cargo run -- proxy`), then query:
@@ -675,42 +661,17 @@ Response `evidence` field:
 ```json
 "evidence": {
   "evidence_version": 3,
-  "engine": "ZkSlowLane",
-  "proof_hash": "9a1b...",
+  "engine": "FastLane",
+  "attestation_hash": "9a1b...",
+  "signing_version": 3,
   "actual_row_count": 47,
   "data_exfiltrated": 0,
-  "human_summary": "Computed COUNT over 47 rows from 'headcount_low' inside a zero-knowledge circuit (UltraHonk proof). Raw records never left the institution's infrastructure. Proof is independently verifiable offline via `zemtik verify <bundle.zip>`.",
+  "human_summary": "Computed COUNT over 47 rows from 'headcount_low' attested with Ed25519. Raw records never left the institution's infrastructure.",
   "checks_performed": ["intent_classification", "schema_sensitivity_check", "aggregate_only_enforcement", "ed25519_attestation"]
 }
 ```
 
-**AVG on a critical table** (runs two ZK proofs sequentially, ~40-120s):
-
-```bash
-curl http://localhost:4000/v1/chat/completions \
-  -H "Authorization: Bearer $OPENAI_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "gpt-5.4-nano",
-    "messages": [{"role": "user", "content": "What was the average deal size in Q1 2024?"}]
-  }'
-```
-
-Response `evidence` field:
-
-```json
-"evidence": {
-  "evidence_version": 3,
-  "engine": "ZkSlowLane",
-  "proof_hash": "7b2c...",
-  "actual_row_count": 50,
-  "data_exfiltrated": 0,
-  "human_summary": "Computed AVG over 50 rows from 'deals' attested with Ed25519. Raw records never left the institution's infrastructure.",
-  "checks_performed": ["intent_classification", "schema_sensitivity_check", "aggregate_only_enforcement", "ed25519_attestation"]
-}
-```
-
-**Understanding the AVG evidence model (v0.25.0+):** AVG runs a single FastLane aggregate. The result is attested with Ed25519. No ZK proofs are generated. Set `ZEMTIK_INTENT_BACKEND=regex` if you want to skip the embedding model download on first proxy start.
+**Tip:** Set `ZEMTIK_INTENT_BACKEND=regex` to skip the embedding model download (~130 MB) on first proxy start.
 
 ---
 

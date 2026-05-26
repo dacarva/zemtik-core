@@ -375,7 +375,6 @@ Zemtik uses `~/.zemtik/` as its state directory. These variables override indivi
 | Flag | Description |
 |------|-------------|
 | `--port <PORT>` | Port for proxy mode. Default: `4000`. |
-| `--circuit-dir <PATH>` | Override `ZEMTIK_CIRCUIT_DIR` for this run. **(removed in v0.25.0)** |
 
 ---
 
@@ -547,7 +546,7 @@ CREATE TABLE IF NOT EXISTS mcp_audit (
     output_hash     TEXT NOT NULL,           -- SHA-256 of JSON-serialized tool result
     preview_input   TEXT,                    -- first 500 chars of input (null if disabled)
     preview_output  TEXT,                    -- first 500 chars of output (null if disabled)
-    attestation_sig TEXT NOT NULL,           -- Ed25519: "pubkey_hex:sig_hex"
+    attestation_sig TEXT NOT NULL,           -- Ed25519 signature hex (128 chars, 64 bytes)
     public_key_hex  TEXT NOT NULL,           -- Ed25519 public key
     duration_ms     INTEGER NOT NULL,        -- FORK 1 execution time
     mode            TEXT NOT NULL,           -- "tunnel" or "governed"

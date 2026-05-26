@@ -281,7 +281,7 @@ Per batch: reconstruct 4-level Poseidon tree → `eddsa_verify::<PoseidonHasher>
 
 ### 9. Receipts, Bundles, and Verify (`receipts.rs`, `bundle.rs`, `verify.rs`, `merkle.rs`, `proxy/session.rs`)
 
-ZK SlowLane (removed in v0.25.0) wrote portable ZIP bundles under `~/.zemtik/receipts/` with `manifest.json` sidecars. **`cargo run -- verify`** replays offline bundle verification (pre-v0.25.0 bundles only; `bb` removed). FastLane (v0.25.0+) does not generate ZK bundles — attestation hash is stored in `receipts.db`. The HTTP proxy exposes a receipt viewer route for bundle ids (see `proxy.rs`).
+ZK SlowLane (removed in v0.25.0) wrote portable ZIP bundles under `~/.zemtik/receipts/` with `manifest.json` sidecars. **`cargo run -- verify`** replays offline bundle verification (pre-v0.25.0 bundles only; `bb` removed). FastLane (v0.25.0+) does not generate ZK bundles — `attestation_hash` is stored in `receipts.db` (via the `evidence_json` column); the `proof_hash` column is `NULL` for all FastLane rows. The HTTP proxy exposes a receipt viewer route for bundle ids (see `proxy.rs`).
 
 **Session Merkle receipts (v0.23+, always-on in standard proxy).** Every request through any proxy lane (FastLane, ZK, General, passthrough) automatically records a signed Merkle leaf into the active session. Sessions are keyed by API key (`__global__` for unauthenticated traffic). A session closes after 30 minutes of idle time or 4 hours of maximum age, at which point `close_and_sign()` computes the Merkle root and persists a `session_receipts` row to `receipts.db`.
 
@@ -798,7 +798,7 @@ Policy (`schema_config.json` `"sensitivity"` field) controls table configuration
 
 3. **Fixed batch geometry (historical, removed v0.25.0):** `TX_COUNT` and `BATCH_COUNT` were compile-time constants (50 × 10 = 500 rows). FastLane has no fixed row geometry.
 
-4. **Query expressiveness:** FastLane supports SUM, COUNT, and AVG. MIN/MAX, GROUP BY, and multi-table JOINs are not supported.
+4. **Query expressiveness:** FastLane supports SUM and COUNT only. AVG was removed in v0.25.0 (caused startup Exit 1 when `agg_fn=AVG` is in schema_config.json). MIN/MAX, GROUP BY, and multi-table JOINs are not supported.
 
 5. **Public inputs sidecar (historical, removed v0.25.0):** Human-readable metadata in ZK bundles was not committed inside the circuit. FastLane uses `attestation_hash` in `receipts.db` instead.
 

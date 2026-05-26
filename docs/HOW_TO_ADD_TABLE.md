@@ -56,7 +56,7 @@ Open `~/.zemtik/schema_config.json` and add an entry under `"tables"`:
 
 ### Field guidance
 
-**`agg_fn`** — Aggregation function. Valid values: `"SUM"` (default), `"COUNT"`, `"AVG"`. Case-sensitive, uppercase required.
+**`agg_fn`** — Aggregation function. Valid values: `"SUM"` (default), `"COUNT"`. Case-sensitive, uppercase required. `"AVG"` was removed in v0.25.0 — using it causes startup Exit 1.
 
 | Value | What it computes | FastLane (low) | FastLane (critical) | Latency |
 |-------|-----------------|----------------|---------------------|---------|
