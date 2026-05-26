@@ -43,6 +43,24 @@ These 6 items were NOT DONE in the v0.25.0 plan and deferred to a follow-up PR.
 - **Effort:** XS (CC: ~5min)
 - **Priority:** P2
 
+### P2 — Docs: update BabyJubJub/ZK references to Ed25519 across docs/ (found by /ship docs scan, 2026-05-26)
+- **What:** Many docs still describe BabyJubJub attestation as the current signing mechanism and reference nargo/bb/Noir/ZK proofs as active. Key files:
+  - `docs/ARCHITECTURE.md` — BabyJubJub at lines ~14, 44, 56, 129, 161, 206, 210, 223, 260, 280; ZK SlowLane described as active at ~12, 13, 16, 57, 82, 84, 94, 136, 166; `signing_version: 2` listed as current at ~161; `--circuit-dir` CLI flag at ~182
+  - `docs/CONFIGURATION.md` — `--circuit-dir` documented as active at ~16, 25, 83, 378
+  - `docs/CONCEPTS.md` — BabyJubJub at ~81, 95, 107
+  - `docs/GETTING_STARTED.md` — BabyJubJub at ~323, 351, 492, 520-521, 526, 679, 705, 709, 768, 994, 1072
+  - `docs/ZK_CIRCUITS.md` — entirely stale; describes removed ZK circuit architecture
+  - `docs/MCP_ATTESTATION.md` — BabyJubJub at ~42, 65, 87, 107, 131-132, 147-148, 198-199, 225, 243-289, 322, 342, 370
+  - `docs/COMPLIANCE_RECEIPT.md` — BabyJubJub at ~17, 35, 42, 78, 94, 98, 110, 112, 125-126
+  - `docs/EVIDENCE_PACK_AUDITOR_GUIDE.md` — BabyJubJub at ~38, 74, 79, 107-108, 131, 140, 144, 185, 253, 259, 296
+  - `docs/HOW_TO_ADD_TABLE.md` — BabyJubJub at ~25, 45, 65, 69
+  - `docs/SUPPORTED_QUERIES.md` — BabyJubJub at ~87, 104, 105, 118, 171
+  - `CLAUDE.md` line 126 — `signing_version: 2` in engine_fast.rs description
+- **Why:** Open-source users and contributors reading docs will see contradictory information. `ZK_CIRCUITS.md` is especially confusing — it documents a deleted subsystem as if active.
+- **Fix approach:** Update each file to replace BabyJubJub with Ed25519, replace `signing_version: 2` with `signing_version: 3`, add deprecation notices to ZK_CIRCUITS.md (or delete/archive it), remove `--circuit-dir` from CONFIGURATION.md.
+- **Effort:** M (CC: ~45min; many files but mechanical replacements)
+- **Priority:** P2 — ships before or with v0.25.1
+
 ---
 
 ## P2 — Streaming requests produce no Merkle leaf (added 2026-05-21, /review)
