@@ -1,5 +1,7 @@
 # Zemtik Scaling Architecture
 
+> **⚠️ Deprecated — ZK SlowLane removed in v0.25.0.** This document describes the Noir/Barretenberg ZK circuit scaling architecture that was removed in v0.25.0. `vendor/eddsa/` and `circuit/` no longer exist in the repository. The eddsa incompatibility blocker is moot — the ZK path is gone. This document is retained as historical reference only.
+
 **Document type:** Explanation
 **Audience:** Security architects and technical evaluators
 **Goal:** Understand the distinction between recursive proofs and recursive aggregation, and why the production scaling path for Zemtik requires proving to stay inside the bank perimeter.
