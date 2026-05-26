@@ -1,5 +1,50 @@
 # TODOS
 
+## v0.25.0 follow-up — deferred from feat/license-update (2026-05-26, /ship)
+
+These 6 items were NOT DONE in the v0.25.0 plan and deferred to a follow-up PR.
+
+### P1 — install.sh: remove stale ZK tool references
+- **What:** `install.sh` still contains `mkdir -p $CIRCUIT_DIR`, nargo/bb copy blocks, and "ZK" echo strings that reference removed tooling.
+- **Why:** Confuses source-build users who follow the script and wonder why nargo/bb steps exist. Misleads CI pipelines that source install.sh.
+- **Fix:** Remove `INSTALL_ZK_TOOLS` conditional blocks, `nargo`/`bb` copy/check logic, `circuit/` mkdir, and related echo strings from `install.sh`.
+- **Effort:** XS (CC: ~5min)
+- **Priority:** P1 — ships in v0.25.1
+
+### P1 — Dockerfile: remove stale ZK tool references
+- **What:** `Dockerfile` still has `INSTALL_ZK_TOOLS` ARG, nargo/bb install comment blocks, and SRS cache layer references.
+- **Why:** Docker build users see misleading layers. `INSTALL_ZK_TOOLS=true` would silently fail now (tools removed in v0.25.0).
+- **Fix:** Remove `INSTALL_ZK_TOOLS` ARG, nargo/bb install RUN blocks, and SRS cache COPY/ENV lines from Dockerfile.
+- **Effort:** XS (CC: ~5min)
+- **Priority:** P1 — ships in v0.25.1
+
+### P1 — NOTICE: add explicit MIT→BUSL version boundary statement
+- **What:** `NOTICE` file exists and references BUSL-1.1 but does not explicitly state: "The MIT License applies to versions 0.1 through 0.24.0 only. Starting with version 0.25.0, zemtik-core is licensed under the Business Source License 1.1."
+- **Why:** Without this statement, the NOTICE is ambiguous about which version the license transition applies to. Legal clarity requires it.
+- **Fix:** Add one paragraph to `NOTICE` with the explicit version boundary.
+- **Effort:** XS (CC: ~2min)
+- **Priority:** P1 — legal clarity
+
+### P2 — docs/LICENSING.md: 7-question FAQ
+- **What:** Create `docs/LICENSING.md` with a 7-question FAQ covering: what BUSL-1.1 means, what the Change Date is, what the Additional Use Grant permits, how the zemtik.com/pricing definition works, what happens to MIT-licensed versions, and how contributors are affected.
+- **Why:** Users and contributors need a plain-language FAQ. Identified in plan as PR2 scope.
+- **Effort:** S (CC: ~20min)
+- **Priority:** P2 — ships in v0.25.1 or follow-up
+
+### P2 — README: add 30-day notice banner for license change
+- **What:** Add a brief banner at the top of README.md noting the v0.25.0 license change from MIT to BUSL-1.1 with a link to the NOTICE and docs/LICENSING.md.
+- **Why:** Existing users who pull the repo after v0.25.0 should immediately see the license change. Identified as PR3 comms item.
+- **Effort:** XS (CC: ~5min)
+- **Priority:** P2
+
+### P2 — Test: evidence_version serde backward compat (missing field → 2)
+- **What:** Add a unit test to `tests/test_evidence.rs` that deserializes an `EvidencePack` JSON object **without** the `evidence_version` field and asserts the deserialized value equals `2` (the serde default).
+- **Why:** The `default_evidence_version()` function's behavior is critical for reading legacy DB receipts. No test currently exercises the "missing field deserializes as 2" path.
+- **Effort:** XS (CC: ~5min)
+- **Priority:** P2
+
+---
+
 ## P2 — Streaming requests produce no Merkle leaf (added 2026-05-21, /review)
 
 - **What:** Streaming responses (`"stream": true`) through `/v1/messages` and GeneralLane `/v1/chat/completions` skip `record_leaf`. The client receives the response correctly, but no leaf is appended to the active Merkle session. The receipt is signed with fewer leaves than actual API calls made.
