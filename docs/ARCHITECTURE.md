@@ -208,7 +208,7 @@ payload = SHA-256(
     effective_client_id_le
 )
 sig = Ed25519_sign(bank_sk, payload)   // ed25519_dalek; bank_sk is Ed25519 key
-attestation_hash = SHA-256(hex(sig))
+attestation_hash = hex(SHA-256(sig.to_bytes()))  // SHA-256 of 64 raw sig bytes, then hex-encoded
 ```
 
 `signing_version: 3` (introduced in v0.25.0) identifies Ed25519 signing. v2 (BabyJubJub, v0.7.0–v0.24.x) is retained in the DB for historical receipts. The `attestation_hash` is included in the `EvidencePack`, but FastLane receipts do not persist it to `receipts.db`: the FastLane write path records `proof_hash: None` in `src/proxy.rs`.
@@ -558,7 +558,7 @@ payload = SHA-256(
   → 32-byte payload hash
 
 sig = Ed25519_sign(bank_sk, payload)   // ed25519_dalek (RFC 8032)
-attestation_hash = SHA-256(hex(sig))
+attestation_hash = hex(SHA-256(sig.to_bytes()))  // SHA-256 of 64 raw sig bytes, then hex-encoded
 ```
 
 **5. OpenAI payload (what actually crosses the perimeter)**

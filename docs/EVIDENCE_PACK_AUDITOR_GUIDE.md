@@ -106,7 +106,7 @@ An ordered list of every cryptographic and policy check Zemtik ran before forwar
 | `intent_classification` | The user's natural-language prompt was analyzed to identify which database table to query and which aggregation function to apply. Zemtik did not forward the prompt to any AI system during this step. |
 | `schema_sensitivity_check` | The identified table's sensitivity level was looked up from the institution's `schema_config.json` configuration file. This determines whether the query goes through FastLane or ZK SlowLane. |
 | `aggregate_only_enforcement` | (FastLane only) Confirmed that the computation produces exactly one aggregate scalar. This is an architectural check — the query API does not expose a path for returning individual rows. |
-| `ed25519_attestation` | The aggregate result was digitally signed with Ed25519 (RFC 8032). The signature covers `aggregate_as_decimal` hashed with SHA-256. If the aggregate value is altered after signing, the signature will not verify. |
+| `ed25519_attestation` | The aggregate result was digitally signed with Ed25519 (RFC 8032). The signature covers a SHA-256 composite payload of 13 fields: `category_name`, `start_unix_le`, `end_unix_le`, `aggregate_le`, `row_count_le`, `timestamp_le`, `resolved_table`, `value_column`, `timestamp_column`, `category_column_or_empty`, `agg_fn`, `metric_label`, and `effective_client_id_le`. If any field is altered after signing, the signature will not verify. |
 | `babyjubjub_signing` | (historical — ZK SlowLane removed v0.25.0) Each batch of raw transactions was signed before entering the ZK circuit, creating cryptographic commitments to the input data. |
 | `poseidon_commitment` | (historical — ZK SlowLane removed v0.25.0) A Poseidon hash (a ZK-native hash function) was computed over each signed batch inside the circuit, linking the proof to the committed input data. |
 | `ultrahonk_proof` | (historical — ZK SlowLane removed v0.25.0) An UltraHonk zero-knowledge proof was generated. This proof certifies that the claimed aggregate is the correct result of applying the stated aggregation function to the committed input data — without revealing any individual row. |
@@ -143,7 +143,7 @@ SHA-256 of the Ed25519 signature bytes (64-byte raw Ed25519 signature). To verif
 
 1. Ask the institution for their Ed25519 verifying key (`~/.zemtik/keys/bank_sk.pub` or the `key_id` field in the receipt).
 2. Re-compute `SHA-256(<64-byte Ed25519 signature>)` from the raw signature bytes and confirm it matches `attestation_hash`.
-3. Verify the Ed25519 signature over `SHA-256(aggregate_as_decimal)` using the public key and standard Ed25519 (RFC 8032) verification.
+3. Reconstruct the 13-field composite payload (see `ed25519_attestation` row above), hash it with SHA-256 to produce a 32-byte message, then verify the Ed25519 signature over that 32-byte message using the public key and standard Ed25519 (RFC 8032) verification.
 
 ---
 

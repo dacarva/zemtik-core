@@ -84,7 +84,7 @@ Three aggregation functions are supported. Each routes differently based on `sen
 |-------------|---------------|---------------------|-------|
 | SUM | Yes | Yes | Sums a numeric column |
 | COUNT | Yes | Yes | Counts matching rows (non-null `value_column`; use a PK or non-nullable column) |
-| AVG | No | Not supported (removed in v0.25.0) | Was composite ZK proof pre-v0.25.0 |
+| AVG | No (startup Exit 1) | No (startup Exit 1) | Removed in v0.25.0 — ZK SlowLane was the only implementation. Using `agg_fn=AVG` in schema_config.json prevents proxy startup. |
 | MIN / MAX | No | No (Phase 2) | |
 | Percentiles | No | No | |
 
@@ -134,8 +134,8 @@ The routing decision and confidence score are included in every response's `evid
 | `bb verify` fails | 500 | `"proof verification failed"` **(N/A — ZK removed in v0.25.0)** |
 | More than 500 matching rows (ZK path) | 422 | `"Too many matching rows (N=...). ZK SlowLane supports up to 500 transactions per query. Narrow the time range or set sensitivity to 'low' to use FastLane instead."` **(historical — ZK path removed in v0.25.0)** |
 | COUNT table with nullable `value_column` (ZK path) | Runtime 422 | Circuit counts all padded rows that match time/category filters regardless of null semantics — use a primary key or NOT NULL column for `value_column` to avoid incorrect counts |
-| AVG query with no matching rows (COUNT=0) | 422 | `"AVG: no matching transactions in the queried time period. The COUNT step returned 0. Check that the time range and table key match existing data."` |
-| Unrecognized `agg_fn` value in schema_config.json | Exit 1 | serde parse error — valid values are `"SUM"`, `"COUNT"`, `"AVG"` (case-sensitive, uppercase) |
+| AVG query with no matching rows (COUNT=0) | N/A | **(historical — AVG causes startup Exit 1 in v0.25.0; this error can no longer fire at runtime)** |
+| `agg_fn=AVG` in schema_config.json | Exit 1 | `"schema_config: table '...': agg_fn=AVG is not supported. Use agg_fn=SUM or agg_fn=COUNT instead."` — AVG removed in v0.25.0 (ZK SlowLane). Valid values: `"SUM"`, `"COUNT"` (case-sensitive, uppercase) |
 | Circuit compilation timeout on first ZK request | 504 | `"ZK circuit compilation timed out. This is expected on first use (~30-120s). Retry the request."` |
 
 ---
