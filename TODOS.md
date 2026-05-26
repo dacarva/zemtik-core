@@ -11,6 +11,8 @@ These 6 items were NOT DONE in the v0.25.0 plan and deferred to a follow-up PR.
 - **Effort:** XS (CC: ~5min)
 - **Priority:** P1 — ships in v0.25.1
 
+### ~~P1 — vendor/eddsa: delete stale vendored library~~ DONE in chore/delete-vendor-eddsa (2026-05-26)
+
 ### ~~P1 — install.sh: remove stale ZK tool references~~ DONE in fix/pr55-conflicts (2026-05-26, /qa verified)
 
 ### ~~P1 — Dockerfile: remove stale ZK tool references~~ DONE in feat/license-update (2026-05-26)
