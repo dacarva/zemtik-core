@@ -383,7 +383,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full stable API referen
 
 [![License: BUSL-1.1](https://img.shields.io/badge/License-BUSL_1.1-blue.svg)](LICENSE)
 
-[BUSL-1.1](LICENSE) — © 2026 David Carvajal / Zemtik.
+[BUSL-1.1](LICENSE) — © 2026 Zemtik.
 Internal self-hosted use and SI deployments (with Zemtik commercial subscription) are permitted.
 Offering zemtik-core as a managed service to third parties requires a commercial license.
 Converts to Apache 2.0 on 2030-05-25. See [docs/LICENSING.md](docs/LICENSING.md) for use grant details.
