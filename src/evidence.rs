@@ -3,24 +3,16 @@ use crate::types::EvidencePack;
 const CHECK_INTENT: &str = "intent_classification";
 const CHECK_SCHEMA_SENS: &str = "schema_sensitivity_check";
 const CHECK_AGG_ONLY: &str = "aggregate_only_enforcement";
-const CHECK_BJJ_ATTEST: &str = "babyjubjub_attestation";
-const CHECK_BJJ_SIGN: &str = "babyjubjub_signing";
-const CHECK_POSEIDON: &str = "poseidon_commitment";
-const CHECK_ULTRAHONK: &str = "ultrahonk_proof";
-const CHECK_BB_VERIFY: &str = "bb_verify_local";
+const CHECK_ED25519_ATTEST: &str = "ed25519_attestation";
 
 /// Generate a human-readable compliance summary and ordered check list for
 /// a given engine path. Called by each call site before `build_evidence_pack`.
 ///
-/// FastLane: 4 checks (intent → schema → agg-only → BabyJubJub attestation).
-/// ZK SlowLane (SUM/COUNT): 6 checks (intent → schema → BabyJubJub sign →
-///   Poseidon → UltraHonk proof → bb local verify).
-/// ZK SlowLane (AVG composite): 11 checks — two full ZK circuits (SUM + COUNT),
-///   each with signing/Poseidon/proof/verify (4 checks each), plus BabyJubJub
-///   attestation for the final avg = sum ÷ count division.
+/// FastLane: 4 checks (intent → schema → agg-only → Ed25519 attestation).
+/// ZK SlowLane was removed in v0.25.0; all routes use FastLane.
 ///
 /// # Panics
-/// Panics via `unreachable!` if `engine` is not `"fast_lane"` or `"zk_slow_lane"`.
+/// Panics via `unreachable!` if `engine` is not `"fast_lane"`.
 /// This is intentional — callers are internal and use string literals; an unknown
 /// engine indicates a programming error, not a runtime condition.
 pub fn evidence_summary(
@@ -33,55 +25,14 @@ pub fn evidence_summary(
         "fast_lane" => (
             format!(
                 "Aggregated {} rows from '{}' into a single {} attested by Zemtik \
-                 (BabyJubJub EdDSA). No individual records left the institution's infrastructure.",
+                 (Ed25519, RFC 8032). No individual records left the institution's infrastructure.",
                 row_count, table, agg_fn
             ),
             vec![
                 CHECK_INTENT.into(),
                 CHECK_SCHEMA_SENS.into(),
                 CHECK_AGG_ONLY.into(),
-                CHECK_BJJ_ATTEST.into(),
-            ],
-        ),
-        "zk_slow_lane" if agg_fn.eq_ignore_ascii_case("avg") => (
-            format!(
-                "Computed AVG over {} rows from '{}' using two sequential zero-knowledge circuits \
-                 (SUM + COUNT, each UltraHonk proof), then attested the division result with \
-                 BabyJubJub EdDSA. Raw records never left the institution's infrastructure. \
-                 SUM proof is independently verifiable offline via `zemtik verify <bundle.zip>`.",
-                row_count, table
-            ),
-            vec![
-                CHECK_INTENT.into(),
-                CHECK_SCHEMA_SENS.into(),
-                // SUM circuit (full: sign → commit → prove → verify)
-                CHECK_BJJ_SIGN.into(),
-                CHECK_POSEIDON.into(),
-                CHECK_ULTRAHONK.into(),
-                CHECK_BB_VERIFY.into(),
-                // COUNT circuit (full: sign → commit → prove → verify)
-                CHECK_BJJ_SIGN.into(),
-                CHECK_POSEIDON.into(),
-                CHECK_ULTRAHONK.into(),
-                CHECK_BB_VERIFY.into(),
-                // Division attestation
-                CHECK_BJJ_ATTEST.into(),
-            ],
-        ),
-        "zk_slow_lane" => (
-            format!(
-                "Computed {} over {} rows from '{}' inside a zero-knowledge circuit (UltraHonk proof). \
-                 Raw records never left the institution's infrastructure. \
-                 Proof is independently verifiable offline via `zemtik verify <bundle.zip>`.",
-                agg_fn, row_count, table
-            ),
-            vec![
-                CHECK_INTENT.into(),
-                CHECK_SCHEMA_SENS.into(),
-                CHECK_BJJ_SIGN.into(),
-                CHECK_POSEIDON.into(),
-                CHECK_ULTRAHONK.into(),
-                CHECK_BB_VERIFY.into(),
+                CHECK_ED25519_ATTEST.into(),
             ],
         ),
         _ => unreachable!("evidence_summary: unknown engine '{}'", engine),
@@ -90,8 +41,8 @@ pub fn evidence_summary(
 
 /// Build an EvidencePack from either engine's output.
 ///
-/// FastLane path: `attestation_hash` is set, `proof_hash` is None.
-/// ZK SlowLane path: `proof_hash` is set, `attestation_hash` is None.
+/// FastLane path: `attestation_hash` is set, `proof_hash` is always None (v0.25.0+).
+/// `proof_hash` retained in schema for DB compat with legacy ZK SlowLane rows.
 /// `outgoing_prompt_hash`: SHA-256 of the JSON payload sent to the LLM (Rust-layer commitment).
 /// `human_summary` and `checks_performed`: call `evidence_summary` first and pass the results.
 #[allow(clippy::too_many_arguments)]
@@ -130,5 +81,6 @@ pub fn build_evidence_pack(
         human_summary,
         checks_performed,
         llm_provider,
+        evidence_version: 3,
     }
 }

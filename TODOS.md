@@ -1,13 +1,127 @@
 # TODOS
 
-## P3 — Receipt proxy: request body size cap (added 2026-05-19, /plan-ceo-review)
+## v0.25.0 follow-up — deferred from feat/license-update (2026-05-26, /ship)
 
-- **What:** Add an Axum body size limit to `handle_messages` and `handle_chat_completions`. Both handlers buffer the full request body as `Bytes` before SHA-256 hashing — no cap today.
-- **Why:** Very large payloads (multi-MB context windows, accidental file uploads) could OOM the proxy. LLM clients rarely exceed 1MB in practice, so risk is low now, but grows as context windows expand.
-- **Context:** Surfaced by outside voice during CEO review of feat/merkle-receipt-universal-provider. Pre-existing gap (handle_messages) now present on two handlers. Fix: `axum::extract::DefaultBodyLimit::max(4 * 1024 * 1024)` layer on the Axum router, returning 413 on overflow.
-- **Effort:** S (human: ~30 min / CC: ~5 min)
-- **Priority:** P3 — no user-visible risk at current scale; revisit when proxy sees >10 concurrent users
-- **Depends on:** Nothing
+These 6 items were NOT DONE in the v0.25.0 plan and deferred to a follow-up PR.
+
+### P1 — install.sh: remove stale ZK tool references
+- **What:** `install.sh` still contains `mkdir -p $CIRCUIT_DIR`, nargo/bb copy blocks, and "ZK" echo strings that reference removed tooling.
+- **Why:** Confuses source-build users who follow the script and wonder why nargo/bb steps exist. Misleads CI pipelines that source install.sh.
+- **Fix:** Remove `INSTALL_ZK_TOOLS` conditional blocks, `nargo`/`bb` copy/check logic, `circuit/` mkdir, and related echo strings from `install.sh`.
+- **Effort:** XS (CC: ~5min)
+- **Priority:** P1 — ships in v0.25.1
+
+### ~~P1 — Dockerfile: remove stale ZK tool references~~ DONE in feat/license-update (2026-05-26)
+
+### P1 — NOTICE: add explicit MIT→BUSL version boundary statement
+- **What:** `NOTICE` file exists and references BUSL-1.1 but does not explicitly state: "The MIT License applies to versions 0.1 through 0.24.0 only. Starting with version 0.25.0, zemtik-core is licensed under the Business Source License 1.1."
+- **Why:** Without this statement, the NOTICE is ambiguous about which version the license transition applies to. Legal clarity requires it.
+- **Fix:** Add one paragraph to `NOTICE` with the explicit version boundary.
+- **Effort:** XS (CC: ~2min)
+- **Priority:** P1 — legal clarity
+
+### P2 — docs/LICENSING.md: 7-question FAQ
+- **What:** Create `docs/LICENSING.md` with a 7-question FAQ covering: what BUSL-1.1 means, what the Change Date is, what the Additional Use Grant permits, how the zemtik.com/pricing definition works, what happens to MIT-licensed versions, and how contributors are affected.
+- **Why:** Users and contributors need a plain-language FAQ. Identified in plan as PR2 scope.
+- **Effort:** S (CC: ~20min)
+- **Priority:** P2 — ships in v0.25.1 or follow-up
+
+### P2 — README: add 30-day notice banner for license change
+- **What:** Add a brief banner at the top of README.md noting the v0.25.0 license change from MIT to BUSL-1.1 with a link to the NOTICE and docs/LICENSING.md.
+- **Why:** Existing users who pull the repo after v0.25.0 should immediately see the license change. Identified as PR3 comms item.
+- **Effort:** XS (CC: ~5min)
+- **Priority:** P2
+
+### P2 — Test: evidence_version serde backward compat (missing field → 2)
+- **What:** Add a unit test to `tests/test_evidence.rs` that deserializes an `EvidencePack` JSON object **without** the `evidence_version` field and asserts the deserialized value equals `2` (the serde default).
+- **Why:** The `default_evidence_version()` function's behavior is critical for reading legacy DB receipts. No test currently exercises the "missing field deserializes as 2" path.
+- **Effort:** XS (CC: ~5min)
+- **Priority:** P2
+
+### P2 — Docs: update BabyJubJub/ZK references to Ed25519 across docs/ (found by /ship docs scan, 2026-05-26)
+- **What:** Many docs still describe BabyJubJub attestation as the current signing mechanism and reference nargo/bb/Noir/ZK proofs as active. Key files:
+  - `docs/ARCHITECTURE.md` — BabyJubJub at lines ~14, 44, 56, 129, 161, 206, 210, 223, 260, 280; ZK SlowLane described as active at ~12, 13, 16, 57, 82, 84, 94, 136, 166; `signing_version: 2` listed as current at ~161; `--circuit-dir` CLI flag at ~182
+  - `docs/CONFIGURATION.md` — `--circuit-dir` documented as active at ~16, 25, 83, 378
+  - `docs/CONCEPTS.md` — BabyJubJub at ~81, 95, 107
+  - `docs/GETTING_STARTED.md` — BabyJubJub at ~323, 351, 492, 520-521, 526, 679, 705, 709, 768, 994, 1072
+  - `docs/ZK_CIRCUITS.md` — entirely stale; describes removed ZK circuit architecture
+  - `docs/MCP_ATTESTATION.md` — BabyJubJub at ~42, 65, 87, 107, 131-132, 147-148, 198-199, 225, 243-289, 322, 342, 370
+  - `docs/COMPLIANCE_RECEIPT.md` — BabyJubJub at ~17, 35, 42, 78, 94, 98, 110, 112, 125-126
+  - `docs/EVIDENCE_PACK_AUDITOR_GUIDE.md` — BabyJubJub at ~38, 74, 79, 107-108, 131, 140, 144, 185, 253, 259, 296
+  - `docs/HOW_TO_ADD_TABLE.md` — BabyJubJub at ~25, 45, 65, 69
+  - `docs/SUPPORTED_QUERIES.md` — BabyJubJub at ~87, 104, 105, 118, 171
+  - `CLAUDE.md` line 126 — `signing_version: 2` in engine_fast.rs description
+- **Why:** Open-source users and contributors reading docs will see contradictory information. `ZK_CIRCUITS.md` is especially confusing — it documents a deleted subsystem as if active.
+- **Fix approach:** Update each file to replace BabyJubJub with Ed25519, replace `signing_version: 2` with `signing_version: 3`, add deprecation notices to ZK_CIRCUITS.md (or delete/archive it), remove `--circuit-dir` from CONFIGURATION.md.
+- **Effort:** M (CC: ~45min; many files but mechanical replacements)
+- **Priority:** P2 — ships before or with v0.25.1
+
+---
+
+## P2 — Streaming requests produce no Merkle leaf (added 2026-05-21, /review)
+
+- **What:** Streaming responses (`"stream": true`) through `/v1/messages` and GeneralLane `/v1/chat/completions` skip `record_leaf`. The client receives the response correctly, but no leaf is appended to the active Merkle session. The receipt is signed with fewer leaves than actual API calls made.
+- **Affected paths:**
+  - `POST /v1/messages` with `stream: true` → `src/proxy/handlers/mod.rs` streaming branch
+  - `POST /v1/chat/completions` → GeneralLane streaming branch → `src/proxy/lanes/general.rs`
+  - FastLane and ZK lane are unaffected (they don't support streaming — always buffer)
+- **What still works:** Anthropic and OpenAI streaming responses are delivered to clients correctly. The proxy itself functions. Only the audit trail (Merkle receipt) is incomplete.
+- **Root cause:** `stream_openai_passthrough` returns `(Response, oneshot::Receiver<[u8;32]>)`. The receiver fires with the response hash when the last SSE chunk arrives. Both streaming handlers drop `_hash_rx` instead of awaiting it and calling `record_leaf`.
+- **Fix approach:** Clone `Arc<ProxyState>` into the spawned task and call `session::record_leaf` via the fields off that Arc. Then in each streaming branch:
+  ```rust
+  let (response, hash_rx) = stream_openai_passthrough(upstream).await;
+  let state = Arc::clone(&state);
+  tokio::spawn(async move {
+      if let Ok(resp_hash) = hash_rx.await {
+          session::record_leaf(
+              &state.session_store,
+              &state.session_db,
+              &store_key,
+              &req_arr,
+              &resp_hash,
+              provider,
+              lane,
+          ).await;
+      }
+  });
+  return Ok(response);
+  ```
+- **Impact on MCP:** None. MCP uses `mcp_proxy.rs` with completely separate attestation handlers — unaffected by this gap.
+- **Effort:** S (human: ~1h / CC: ~10min) — ProxyState field type change + two spawn blocks
+- **Priority:** P2 — affects audit completeness for any streaming Anthropic or GeneralLane deployment
+
+---
+
+## P2 — Unified proxy: body size cap on /v1/chat/completions (added 2026-05-21, /plan-ceo-review)
+
+- **What:** Apply `axum::extract::DefaultBodyLimit::max(4 * 1024 * 1024)` to `/v1/chat/completions` only. Do NOT apply to `/v1/messages` (Anthropic endpoint supports PDFs and images which can exceed 4MB). `/v1/messages` may optionally get a higher cap (e.g. 32MB) but not the same 4MB limit.
+- **Why:** ZK/FastLane data queries are JSON with table keys — never more than a few KB. The original P3 TODO was written for receipt_mode.rs handlers but misapplied to Anthropic passthrough. OOM risk for data queries is low now, but 4MB cap on `/v1/chat/completions` is safe and closes the gap.
+- **Context:** Updated from original P3 body size cap TODO (2026-05-19). Scope narrowed to data-query lane only based on outside voice finding that 4MB cap on /v1/messages breaks Anthropic multi-modal requests. Part of feat/architecure-optimization Phase 3b.
+- **Effort:** S (human: ~15 min / CC: ~5 min)
+- **Priority:** P2 — ships as part of Phase 3b in feat/architecure-optimization
+- **Depends on:** Phase 3b route additions
+
+---
+
+## P3 — Session module: lockless leaf recording via tokio channel (added 2026-05-21, /plan-ceo-review)
+
+- **What:** Replace `Arc<TokioMutex<Session>>` leaf recording with a channel-based single-writer task. `record_leaf()` sends `(req_hash, resp_hash, lane, provider)` to a `tokio::sync::mpsc::Sender`. A dedicated task owns the `Session` and serializes all leaf writes. Caller never acquires a mutex.
+- **Why:** The current double-mutex (outer store lock + inner session lock) creates contention at 100+ concurrent requests. Each request acquires both mutexes sequentially. At pilot scale this is fine; at production scale leaf recording becomes the hot path.
+- **Context:** Design doc explicitly deferred this. The API surface (`record_leaf` signature) stays identical — callers pass the same arguments, just to a channel instead of a lock. The sender is stored in the SessionStore alongside the session handle. Can be retrofitted without breaking existing callers.
+- **Effort:** M (human: ~3h / CC: ~30min)
+- **Priority:** P3 — revisit when proxy handles >100 concurrent requests or leaf recording appears in profiling
+- **Depends on:** Phase 4 of feat/architecure-optimization complete (session module stable)
+
+---
+
+## P3 — Session module: GET /receipt/stream — live SSE Merkle root feed (added 2026-05-21, /plan-ceo-review)
+
+- **What:** Add `GET /receipt/stream` SSE endpoint. Auditors subscribe and receive server-sent events as leaves are appended: `data: {"leaf_index": N, "leaf_hash": "...", "running_root": "..."}`. When the session closes, a final `data: {"event": "close", "merkle_root": "...", "signature": "..."}` event is sent.
+- **Why:** Completes the 10x audit dashboard vision. The session module (`src/proxy/session.rs`) built in Phase 1-4 is the foundation. Auditors can watch the tree grow live without polling `/receipt/status`.
+- **Context:** Identified as 12-month ideal during CEO review of feat/architecure-optimization. Requires a broadcast channel (e.g. `tokio::sync::broadcast`) on the Session struct to fan out leaf events to SSE subscribers. The session module's `record_leaf` fn needs to emit on this channel alongside the DB write.
+- **Effort:** L (human: ~1 day / CC: ~2h)
+- **Priority:** P3 — post v0.24.0; requires stable session module API
+- **Depends on:** v0.24.0 complete, session module stable
 
 ---
 

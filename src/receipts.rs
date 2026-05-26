@@ -38,9 +38,10 @@ pub struct Receipt {
     /// SHA-256 of the JSON payload sent to the LLM (Rust-layer commitment).
     /// None for legacy rows (pre-v3) or CLI pipeline rows.
     pub outgoing_prompt_hash: Option<String>,
-    /// FastLane attestation payload version: None or 1 = pre-v0.7.0; 2 = descriptor-bound.
+    /// Attestation payload version. None or 1 = pre-v0.7.0; 2 = BabyJubJub descriptor-bound
+    /// (v0.7–v0.24, deprecated); 3 = Ed25519 (v0.25.0+).
     pub signing_version: Option<u8>,
-    /// Number of real (non-dummy padding) transactions in the ZK proof.
+    /// Number of real (non-padding) transactions included in this receipt.
     /// None for FastLane path or legacy rows (pre-v5).
     pub actual_row_count: Option<usize>,
     /// How the query rewriter resolved this intent. "deterministic" | "llm" | None.
@@ -218,6 +219,43 @@ pub fn run_migration(conn: &Connection) -> anyhow::Result<()> {
         .context("apply migration v10")?;
     }
 
+    if version < 11 {
+        conn.execute_batch(
+            "BEGIN;
+             CREATE TABLE IF NOT EXISTS session_receipts (
+                 id                       TEXT PRIMARY KEY,
+                 started_at               TEXT NOT NULL,
+                 closed_at                TEXT NOT NULL,
+                 leaf_count               INTEGER NOT NULL,
+                 merkle_root              TEXT NOT NULL,
+                 anthropic_count          INTEGER NOT NULL DEFAULT 0,
+                 openai_count             INTEGER NOT NULL DEFAULT 0,
+                 signing_key_id           TEXT NOT NULL,
+                 signing_key_host         TEXT NOT NULL,
+                 signing_key_generated_at TEXT NOT NULL,
+                 signature                TEXT NOT NULL,
+                 schema_version           TEXT NOT NULL DEFAULT 'v1'
+             );
+             CREATE TABLE IF NOT EXISTS session_leaves (
+                 id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                 session_id TEXT NOT NULL,
+                 leaf_index INTEGER NOT NULL,
+                 leaf_hash  TEXT NOT NULL,
+                 req_hash   TEXT NOT NULL,
+                 resp_hash  TEXT NOT NULL,
+                 lane       TEXT NOT NULL,
+                 provider   TEXT NOT NULL DEFAULT 'openai',
+                 created_at TEXT NOT NULL,
+                 UNIQUE (session_id, leaf_index)
+             );
+             CREATE INDEX IF NOT EXISTS idx_session_receipts_closed_at
+                 ON session_receipts(closed_at DESC);
+             PRAGMA user_version = 11;
+             COMMIT;",
+        )
+        .context("apply migration v11")?;
+    }
+
     Ok(())
 }
 
@@ -259,7 +297,7 @@ pub fn insert_receipt(conn: &Connection, r: &Receipt) -> anyhow::Result<()> {
 }
 
 /// Update the evidence_json field on an existing receipt (used when the evidence pack
-/// is built after the initial receipt insert, e.g. ZK SlowLane path).
+/// is built after the initial receipt insert).
 pub fn update_evidence_json(conn: &Connection, receipt_id: &str, json: &str) -> anyhow::Result<()> {
     conn.execute(
         "UPDATE receipts SET evidence_json = ?1 WHERE receipt_id = ?2",

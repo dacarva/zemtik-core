@@ -1,0 +1,21 @@
+zemtik-core
+Copyright (c) 2026 Zemtik Contributors
+
+This product is licensed under the Business Source License 1.1 (BUSL-1.1).
+See the LICENSE file for the full license terms.
+
+This software includes components from the following open-source projects,
+each governed by their own license terms:
+
+- tokio (MIT)
+- axum (MIT)
+- serde / serde_json (MIT / Apache-2.0)
+- reqwest (MIT / Apache-2.0)
+- rusqlite (MIT)
+- ed25519-dalek (BSD-3-Clause)
+- sha2, hmac, hkdf (MIT / Apache-2.0)
+- fastembed (Apache-2.0) [optional embed feature]
+- rmcp (MIT)
+
+Full license texts for all dependencies are available via:
+  cargo tree --format "{p} {l}"

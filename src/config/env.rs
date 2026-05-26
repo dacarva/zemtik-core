@@ -15,7 +15,6 @@ pub enum ZemtikMode {
     #[default]
     Standard,
     Tunnel,
-    Receipt,
 }
 
 // ---------------------------------------------------------------------------
@@ -123,10 +122,6 @@ pub struct AppConfig {
     /// Env: ZEMTIK_TUNNEL_AUDIT_DB_PATH
     #[serde(skip)]
     pub tunnel_audit_db_path: PathBuf,
-    /// Path to session receipts SQLite DB. Default: ~/.zemtik/session_receipts.db.
-    /// Env: ZEMTIK_SESSION_RECEIPTS_DB_PATH
-    #[serde(skip)]
-    pub session_receipts_db_path: PathBuf,
     /// When true, store a 500-char plaintext preview of original OpenAI responses in the audit DB.
     /// Default: false — previews are omitted in production to avoid persisting customer LLM output.
     /// Env: ZEMTIK_TUNNEL_DEBUG_PREVIEWS=1
@@ -323,7 +318,6 @@ impl Default for AppConfig {
             tunnel_semaphore_permits: 50,
             dashboard_api_key: None,
             tunnel_audit_db_path: base.join("tunnel_audit.db"),
-            session_receipts_db_path: base.join("session_receipts.db"),
             tunnel_debug_previews: false,
             query_rewriter_enabled: false,
             query_rewriter_model: "gpt-5.4-nano".to_owned(),
@@ -555,18 +549,23 @@ pub fn load_from_sources(
         config.mode = match s.as_str() {
             "standard" => ZemtikMode::Standard,
             "tunnel" => ZemtikMode::Tunnel,
-            "receipt" => ZemtikMode::Receipt,
+            "receipt" => anyhow::bail!(
+                "ZEMTIK_MODE=receipt is no longer supported (removed in v0.24.0).\n\
+                 \n\
+                 Migration guide:\n\
+                 1. Remove ZEMTIK_MODE=receipt from your environment.\n\
+                 2. Start the proxy normally: zemtik proxy\n\
+                 3. Every request through the proxy now generates a signed Merkle leaf automatically.\n\
+                 4. Verify a session: zemtik receipt verify <session_id>\n\
+                 5. List sessions:    zemtik receipt list\n\
+                 \n\
+                 See docs/RECEIPT_QUICKSTART.md for the full migration guide."
+            ),
             other => anyhow::bail!(
-                "ZEMTIK_MODE: unrecognized value {:?}; accepted: standard, tunnel, receipt",
+                "ZEMTIK_MODE: unrecognized value {:?}; accepted: standard, tunnel",
                 other
             ),
         };
-    }
-    if let Some(v) = env.get("ZEMTIK_SESSION_RECEIPTS_DB_PATH") {
-        let trimmed = v.trim();
-        if !trimmed.is_empty() {
-            config.session_receipts_db_path = expand_tilde(trimmed);
-        }
     }
     if let Some(v) = env.get("ZEMTIK_TUNNEL_API_KEY") {
         config.tunnel_api_key = Some(v.trim().to_owned());
@@ -944,29 +943,26 @@ pub fn load_from_sources(
     }
 
     // Post-layer validation: Anthropic requires both API key and proxy auth key.
-    // Skipped in Receipt mode — the receipt proxy does not need operator LLM credentials.
-    if config.mode != ZemtikMode::Receipt {
-        if config.llm_provider == "anthropic" {
-            anyhow::ensure!(
-                config.anthropic_api_key.as_deref().map(|k| !k.is_empty()).unwrap_or(false),
-                "ZEMTIK_ANTHROPIC_API_KEY is required when ZEMTIK_LLM_PROVIDER=anthropic"
-            );
-            anyhow::ensure!(
-                config.proxy_api_key.as_deref().map(|k| !k.is_empty()).unwrap_or(false),
-                "ZEMTIK_PROXY_API_KEY is required when ZEMTIK_LLM_PROVIDER=anthropic"
-            );
-        }
-        // Post-layer validation: Gemini requires both API key and proxy auth key.
-        if config.llm_provider == "gemini" {
-            anyhow::ensure!(
-                config.gemini_api_key.as_deref().map(|k| !k.is_empty()).unwrap_or(false),
-                "ZEMTIK_GEMINI_API_KEY is required when ZEMTIK_LLM_PROVIDER=gemini"
-            );
-            anyhow::ensure!(
-                config.proxy_api_key.as_deref().map(|k| !k.is_empty()).unwrap_or(false),
-                "ZEMTIK_PROXY_API_KEY is required when ZEMTIK_LLM_PROVIDER=gemini"
-            );
-        }
+    if config.llm_provider == "anthropic" {
+        anyhow::ensure!(
+            config.anthropic_api_key.as_deref().map(|k| !k.is_empty()).unwrap_or(false),
+            "ZEMTIK_ANTHROPIC_API_KEY is required when ZEMTIK_LLM_PROVIDER=anthropic"
+        );
+        anyhow::ensure!(
+            config.proxy_api_key.as_deref().map(|k| !k.is_empty()).unwrap_or(false),
+            "ZEMTIK_PROXY_API_KEY is required when ZEMTIK_LLM_PROVIDER=anthropic"
+        );
+    }
+    // Post-layer validation: Gemini requires both API key and proxy auth key.
+    if config.llm_provider == "gemini" {
+        anyhow::ensure!(
+            config.gemini_api_key.as_deref().map(|k| !k.is_empty()).unwrap_or(false),
+            "ZEMTIK_GEMINI_API_KEY is required when ZEMTIK_LLM_PROVIDER=gemini"
+        );
+        anyhow::ensure!(
+            config.proxy_api_key.as_deref().map(|k| !k.is_empty()).unwrap_or(false),
+            "ZEMTIK_PROXY_API_KEY is required when ZEMTIK_LLM_PROVIDER=gemini"
+        );
     }
 
     // Post-layer validation: catch zero/invalid values that the YAML layer can set

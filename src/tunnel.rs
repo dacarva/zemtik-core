@@ -29,11 +29,10 @@ use uuid::Uuid;
 
 use crate::config::TableConfig;
 use crate::intent;
-use crate::proxy::{ProxyState, is_hop_by_hop, run_fast_lane_engine, run_zk_pipeline, run_avg_pipeline};
+use crate::proxy::{ProxyState, is_hop_by_hop, run_fast_lane_engine};
 use crate::receipts::{insert_tunnel_audit, query_tunnel_audits, tunnel_summary, TunnelAuditFilters};
 use crate::router;
 use crate::types::{IntentResult, OriginalResponseData, Route, TunnelAuditRecord, TunnelMatchStatus};
-use crate::config::AggFn;
 
 // ---------------------------------------------------------------------------
 // Main tunnel handler — POST /v1/chat/completions
@@ -476,74 +475,8 @@ async fn run_fork2_pipeline(
                     Err(e) => (None, None, None, Some(format!("FastLane error: {:?}", e)), None)
                 }
             }
-            Route::ZkSlowLane => {
-                let agg_fn = schema.tables.get(&intent.table)
-                    .map(|tc| tc.agg_fn.clone())
-                    .unwrap_or(AggFn::Sum);
-
-                let config = Arc::clone(&state.config);
-                let key_bytes = state.signing_key_bytes.clone();
-                let rh = request_hash.clone();
-                let ph = prompt_hash.clone();
-                let phf = crate::proxy::compute_prompt_hash_field(&prompt);
-                let intent_c = intent.clone();
-                let agg_fn_c = agg_fn.clone();
-
-                // Wrap in spawn_blocking + local runtime, same as handle_zk_slow_lane.
-                // run_zk_pipeline creates DbBackend with RefCell (!Send), so it must not
-                // be held across tokio task boundaries in a tokio::spawn future.
-                let pipeline_result = if agg_fn == AggFn::Avg {
-                    // Match proxy.rs ordering: avg + sum + count to prevent concurrent
-                    // direct SUM/COUNT requests from corrupting shared circuit Prover.toml files.
-                    let _avg_lock = state.avg_pipeline_lock.lock().await;
-                    let _sum_lock = state.pipeline_locks
-                        .get(&AggFn::Sum)
-                        .expect("pipeline_locks must contain Sum")
-                        .lock()
-                        .await;
-                    let _count_lock = state.pipeline_locks
-                        .get(&AggFn::Count)
-                        .expect("pipeline_locks must contain Count")
-                        .lock()
-                        .await;
-                    let state2 = Arc::clone(&state);
-                    tokio::task::spawn_blocking(move || {
-                        let rt = tokio::runtime::Builder::new_current_thread()
-                            .enable_all()
-                            .build()
-                            .map_err(|e| anyhow::anyhow!("build local runtime: {}", e))?;
-                        rt.block_on(run_avg_pipeline(state2, rh, ph, phf, intent_c, effective_client_id))
-                    })
-                    .await
-                    .unwrap_or_else(|e| Err(anyhow::anyhow!("spawn_blocking join: {}", e)))
-                } else {
-                    let _lock = if let Some(pl) = state.pipeline_locks.get(&agg_fn) {
-                        Some(pl.lock().await)
-                    } else {
-                        None
-                    };
-                    tokio::task::spawn_blocking(move || {
-                        let rt = tokio::runtime::Builder::new_current_thread()
-                            .enable_all()
-                            .build()
-                            .map_err(|e| anyhow::anyhow!("build local runtime: {}", e))?;
-                        rt.block_on(run_zk_pipeline(config, key_bytes, rh, ph, phf, intent_c, effective_client_id, agg_fn_c))
-                    })
-                    .await
-                    .unwrap_or_else(|e| Err(anyhow::anyhow!("spawn_blocking join: {}", e)))
-                };
-
-                match pipeline_result {
-                    Ok(zk) => {
-                        let agg = zk.aggregate as i64;
-                        let row_count = zk.actual_row_count;
-                        let tc = schema.tables.get(&intent.table).cloned();
-                        (Some(agg), Some(row_count), Some("zk_slow_lane".to_owned()), None, tc)
-                    }
-                    Err(e) => (None, None, None, Some(format!("ZK error: {}", e)), None)
-                }
-            }
             // GeneralLane is never dispatched in tunnel mode (tunnel always routes by intent).
+            // ZkSlowLane was removed in v0.25.0; all routes use FastLane.
             Route::GeneralLane => unreachable!("GeneralLane route not used in tunnel mode"),
         };
 

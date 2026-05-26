@@ -1,0 +1,32 @@
+[licenses]
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Unicode-3.0",
+  "Unicode-DFS-2016",
+  "CC0-1.0",
+  "Zlib",
+  "OpenSSL",
+  "BUSL-1.1",
+  # MPL-2.0: file-level copyleft; transitive via dirs (option-ext).
+  # Only modifications to MPL files must be open-sourced — does not propagate.
+  "MPL-2.0",
+  # NCSA: permissive (MIT-like + no-endorsement); transitive via rav1e → image → fastembed (embed feature only).
+  "NCSA",
+  # CDLA-Permissive-2.0: permissive data-sharing license; transitive via webpki-roots → ureq → hf-hub (embed feature only).
+  "CDLA-Permissive-2.0",
+]
+# Any license not in the allow list above is denied by default.
+exceptions = []
+
+[bans]
+# No version duplication allowed for security-critical crates.
+multiple-versions = "warn"
+
+[advisories]
+# Fail on any unpatched vulnerabilities.
+ignore = []

@@ -2,6 +2,92 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.25.0] - 2026-05-25
+
+### License change
+
+- **BUSL-1.1**: zemtik-core is now released under the Business Source License 1.1.
+  Production use requires a commercial license; non-production use is free.
+  The license converts to Apache-2.0 four years after each release date.
+  See `LICENSE` for the full terms and the Additional Use Grant.
+
+### Breaking changes
+
+- **ZK SlowLane removed**: The Noir + Barretenberg ZK proof pipeline is deleted.
+  All data-lane queries now route through FastLane (Ed25519 attestation).
+  `sensitivity="critical"` in `schema_config.json` no longer triggers a ZK proof —
+  it is accepted for config compatibility but routing is always FastLane.
+- **`agg_fn=AVG` removed**: The AVG composite pipeline (sequential SUM+COUNT ZK proofs)
+  is not supported. Use SUM or COUNT. Config validation now returns an error on startup.
+- **Ed25519 replaces BabyJubJub**: FastLane attestation signatures are now Ed25519
+  (RFC 8032) via `ed25519-dalek`. Existing receipts with BabyJubJub signatures
+  (`signing_version: 2`) remain in the DB but cannot be re-verified with the new key.
+- **`signing_version: 3`**: All new receipts written from v0.25.0 onward carry
+  `signing_version: 3` (Ed25519). Legacy rows with `signing_version: 2` are
+  BabyJubJub (v0.7–v0.24).
+- **`evidence_version: 3`**: All new evidence packs carry `evidence_version: 3`
+  (Ed25519). Legacy JSON without the field deserializes as version 2.
+- **GPL dependencies removed**: `poseidon-rs` and `babyjubjub-rs` (both GPL-3.0)
+  are no longer in the dependency tree. `cargo deny check licenses` now passes clean.
+
+### Added
+
+- **`deny.toml`**: `cargo-deny` config added for license enforcement. CI runs
+  `cargo deny check licenses` on every push.
+- **`NOTICE`**: Attribution file added alongside `LICENSE`.
+
+### Removed
+
+- `src/prover.rs`, `src/verify.rs`, `src/bundle.rs` — ZK proof orchestration deleted.
+- `circuit/` subdirectories (sum, count, lib) — Noir mini-circuits deleted.
+- `ZEMTIK_SKIP_CIRCUIT_VALIDATION` — env var still parsed for backward-compat but is a no-op.
+- `Route::ZkSlowLane` enum variant removed; only `FastLane` and `GeneralLane` remain.
+- `zk_tools` block removed from `/health` response.
+- `EngineResult::SignError` dead variant removed — Ed25519 signing is infallible.
+- Dead ZK ZIP reader (`read_public_inputs_from_bundle`) removed from `/verify` handler.
+- `render_verify_page` signature simplified: `readable` ZK bundle parameter removed.
+
+## [0.24.0] - 2026-05-21
+
+### Breaking changes
+
+- **`ZEMTIK_MODE=receipt` removed.** The dedicated receipt proxy mode has been deleted. Merkle session receipts are now always-on in the standard proxy — every request through `zemtik proxy` automatically generates a signed RFC6962 Merkle leaf. No `ZEMTIK_MODE=receipt` required.
+- **`zemtik receipt show` and `zemtik receipt setup` retired.** Both commands exit 1 with a migration message.
+- **`zemtik status` removed.** Use `curl http://localhost:4000/receipt/status` or `GET /receipt/status` instead.
+- **`ZEMTIK_SESSION_RECEIPTS_DB_PATH` removed.** Session receipts are now stored in `receipts.db` (v11 migration adds `session_receipts` and `session_leaves` tables).
+- **`src/receipt_mode.rs` deleted.** The `build_receipt_router` function and `ReceiptState` type are gone; integration tests that used them have been replaced with session-based tests.
+
+### Added
+
+- **`zemtik receipt verify <session_id>`**: verifies a closed session receipt — validates contiguous leaf indices, recomputes Merkle root from stored req/resp hashes, checks Ed25519 signature. Exits 0 on success, 1 on failure with a specific error message.
+- **`zemtik receipt list [--limit N]`**: lists recent closed session receipts from `receipts.db`, showing session ID, close time, leaf counts by provider.
+- **Unified Merkle receipts (Phase 1–3)**: `SessionStore`, `record_leaf`, `close_and_sign` wired into every lane (FastLane, ZK, General, passthrough). `GET /receipt/status` and `GET /receipt/latest` added to standard proxy. Background 60 s expiry task. 5 s graceful shutdown drain.
+- **`docs/RECEIPT_QUICKSTART.md`** rewritten: migration guide with old-vs-new command table, failure message catalog, signature payload spec.
+
+### Migration
+
+```bash
+# Before (v0.23.x)
+ZEMTIK_MODE=receipt zemtik proxy
+zemtik receipt show --session last
+
+# After (v0.24.0+)
+zemtik proxy                                      # receipts are always on
+zemtik receipt list                               # list closed sessions
+zemtik receipt verify <session_id>                # verify a specific session
+curl http://localhost:4000/receipt/status         # live session status
+```
+
+---
+
+## [0.23.0] - unreleased
+
+### Deprecated
+
+- **`ZEMTIK_MODE=receipt` is deprecated** and will be removed in v0.24.0. The dedicated receipt proxy mode is being replaced by always-on Merkle receipts in the standard proxy. Starting with this release, `ZEMTIK_MODE=receipt` still works but emits a deprecation warning. Migrate before upgrading to v0.24.0.
+
+---
+
 ## [0.22.0] - 2026-05-20
 
 ### Added

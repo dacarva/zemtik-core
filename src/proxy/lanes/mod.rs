@@ -1,5 +1,4 @@
 pub(in crate::proxy) mod fast;
-pub(in crate::proxy) mod zk;
 pub(in crate::proxy) mod general;
 
 use serde_json::Value;

@@ -1,35 +1,23 @@
-use std::sync::LazyLock;
-
 use chrono::Utc;
-use num_bigint::BigInt;
+use ed25519_dalek::{Signer, SigningKey};
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 
 use crate::config::TableConfig;
-use crate::db::{aggregate_table, PrivateKey};
+use crate::db::aggregate_table;
 use crate::types::{EngineResult, FastLaneResult};
-
-/// BN254 scalar field order — parsed once at startup, never again.
-/// SHA-256 produces 256-bit values; ~25% exceed this order. Reduce mod r before signing.
-static BN254_FIELD_ORDER: LazyLock<BigInt> = LazyLock::new(|| {
-    BigInt::parse_bytes(
-        b"21888242871839275222246405745257275088548364400416034343698204186575808495617",
-        10,
-    )
-    .expect("BN254 scalar field order")
-});
 
 /// Sign an aggregate result and return a `FastLaneResult` with full query-descriptor attestation.
 ///
 /// `now_unix` is injectable for deterministic tests; pass `Utc::now().timestamp()` in production.
 ///
-/// Signing version 2: payload includes the query descriptor (physical_table, value_column,
-/// timestamp_column, category_column, agg_fn, metric_label) and the effective client_id
-/// (`0` when `skip_client_id_filter=true`, signalling a non-tenant-scoped query).
-/// Called by both the SQLite path (via `run_fast_lane`) and the Supabase path.
+/// Signing version 3 (Ed25519 / RFC 8032): payload includes the query descriptor
+/// (physical_table, value_column, timestamp_column, category_column, agg_fn, metric_label)
+/// and the effective client_id (`0` when `skip_client_id_filter=true`, signalling a
+/// non-tenant-scoped query). Replaces BabyJubJub (v2) to eliminate GPL-3.0 transitive dep.
 #[allow(clippy::too_many_arguments)]
 pub fn attest_fast_lane(
-    signing_key: &PrivateKey,
+    signing_key: &SigningKey,
     client_id: i64,
     table_key: &str,
     table_config: &TableConfig,
@@ -53,7 +41,7 @@ pub fn attest_fast_lane(
     h.update(aggregate.to_le_bytes());
     h.update((row_count as u64).to_le_bytes());
     h.update(timestamp_unix.to_le_bytes());
-    // Descriptor fields (signing_version 2)
+    // Descriptor fields
     h.update(table_config.resolved_table(table_key).as_bytes());
     h.update(table_config.value_column.as_bytes());
     h.update(table_config.timestamp_column.as_bytes());
@@ -69,23 +57,14 @@ pub fn attest_fast_lane(
     h.update(attested_client_id.to_le_bytes());
     let payload_bytes: [u8; 32] = h.finalize().into();
 
-    // BabyJubJub sign
-    let msg_raw = BigInt::from_bytes_le(num_bigint::Sign::Plus, &payload_bytes);
-    let msg = msg_raw % &*BN254_FIELD_ORDER;
-    let sig = match signing_key.sign(msg) {
-        Ok(s) => s,
-        Err(e) => return EngineResult::SignError(e.to_string()),
-    };
+    // Ed25519 sign (RFC 8032) — no field reduction needed, arbitrary byte strings are valid.
+    let sig = signing_key.sign(&payload_bytes);
 
-    // attestation_hash = SHA-256(sig_r8_x || ":" || sig_r8_y || ":" || sig_s)
-    // Colon separators prevent decimal-string collisions (e.g. x=1,y=23 vs x=12,y=3).
-    let sig_bytes = format!("{}:{}:{}", sig.r_b8.x, sig.r_b8.y, sig.s);
-    let attestation_hash = hex::encode(Sha256::digest(sig_bytes.as_bytes()));
+    // attestation_hash = SHA-256(Ed25519 signature bytes)
+    let attestation_hash = hex::encode(Sha256::digest(sig.to_bytes()));
 
-    // key_id = SHA-256(pub_key_x || ":" || pub_key_y)
-    let pub_key = signing_key.public();
-    let key_material = format!("{}:{}", pub_key.x, pub_key.y);
-    let key_id = hex::encode(Sha256::digest(key_material.as_bytes()));
+    // key_id = SHA-256(Ed25519 verifying-key bytes)
+    let key_id = hex::encode(Sha256::digest(signing_key.verifying_key().as_bytes()));
 
     EngineResult::Ok(FastLaneResult {
         aggregate,
@@ -104,7 +83,7 @@ pub fn attest_fast_lane(
 #[allow(clippy::too_many_arguments)]
 pub fn run_fast_lane(
     db_conn: &Connection,
-    signing_key: &PrivateKey,
+    signing_key: &SigningKey,
     client_id: i64,
     table_key: &str,
     table_config: TableConfig,

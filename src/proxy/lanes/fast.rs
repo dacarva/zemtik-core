@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::anonymizer::Vault;
 use crate::types::{EngineResult, FastLaneResult, IntentResult};
 use crate::{db, engine_fast, evidence, receipts};
-use super::super::state::ProxyState;
+use super::super::{session, state::ProxyState};
 use super::super::ProxyError;
 use super::zemtik_evidence_envelope;
 
@@ -24,7 +24,7 @@ pub(crate) struct FastLaneEngineOutput {
     pub(crate) metric_label: String,
 }
 
-/// Run the FastLane engine (DB aggregate → BabyJubJub attestation).
+/// Run the FastLane engine (DB aggregate → Ed25519 attestation).
 /// Extracted from handle_fast_lane so tunnel.rs can call the engine without the HTTP layer.
 pub(crate) async fn run_fast_lane_engine(
     state: &Arc<ProxyState>,
@@ -34,7 +34,6 @@ pub(crate) async fn run_fast_lane_engine(
     let category_name = intent.category_name.clone();
     let start = intent.start_unix_secs;
     let end = intent.end_unix_secs;
-    let key_bytes = state.signing_key_bytes.clone();
     let client_id = effective_client_id;
     let table = intent.table.clone();
 
@@ -68,16 +67,14 @@ pub(crate) async fn run_fast_lane_engine(
         .await
         .map_err(ProxyError::Internal)?;
 
-        let key_bytes2 = key_bytes.clone();
+        let signing_key2 = state.session_signing_key.clone();
         let category_name2 = category_name.clone();
         let table_key2 = table.clone();
         let table_config2 = table_config.clone();
         tokio::task::spawn_blocking(move || {
-            let signing_key = db::PrivateKey::import(key_bytes2)
-                .map_err(|e| anyhow::anyhow!("import signing key: {}", e))?;
             Ok::<EngineResult, anyhow::Error>(
                 engine_fast::attest_fast_lane(
-                    &signing_key, client_id, &table_key2, &table_config2,
+                    &signing_key2, client_id, &table_key2, &table_config2,
                     &category_name2, aggregate, row_count, start, end,
                     chrono::Utc::now().timestamp(),
                 )
@@ -88,6 +85,7 @@ pub(crate) async fn run_fast_lane_engine(
         .map_err(ProxyError::Internal)?
     } else {
         let state2 = Arc::clone(state);
+        let signing_key_blocking = state.session_signing_key.clone();
         let category_name_blocking = category_name.clone();
         let table_key_blocking = table.clone();
         let table_config_blocking = table_config.clone();
@@ -95,11 +93,9 @@ pub(crate) async fn run_fast_lane_engine(
             let guard = state2.ledger_db
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let signing_key = db::PrivateKey::import(key_bytes)
-                .map_err(|e| anyhow::anyhow!("import signing key: {}", e))?;
             Ok::<EngineResult, anyhow::Error>(
                 engine_fast::run_fast_lane(
-                    &guard, &signing_key, client_id,
+                    &guard, &signing_key_blocking, client_id,
                     &table_key_blocking, table_config_blocking,
                     &category_name_blocking, start, end,
                 )
@@ -114,9 +110,6 @@ pub(crate) async fn run_fast_lane_engine(
         EngineResult::Ok(r) => r,
         EngineResult::DbError(e) => {
             return Err(ProxyError::DbError(e));
-        }
-        EngineResult::SignError(e) => {
-            return Err(ProxyError::Internal(anyhow::anyhow!("FastLane sign error: {}", e)));
         }
     };
 
@@ -239,7 +232,7 @@ pub(in crate::proxy) async fn handle_fast_lane(
                 data_exfiltrated: 0,
                 intent_confidence: Some(intent_result.confidence),
                 outgoing_prompt_hash: Some(outgoing_hash),
-                signing_version: Some(2),
+                signing_version: Some(3),
                 actual_row_count: None,
                 rewrite_method: intent_result.rewrite_method.as_ref().map(|m| m.to_string()),
                 rewritten_query: intent_result.rewritten_query.clone(),
@@ -266,6 +259,14 @@ pub(in crate::proxy) async fn handle_fast_lane(
         total_start.elapsed().as_secs_f64() * 1000.0,
     );
 
+    // Merkle session: always use __global__ so /receipt/status and /receipt/latest
+    // reflect all requests. Per-client keying (multi-tenant) is deferred.
+    let store_key = "__global__";
+    let req_hash_bytes: [u8; 32] = hex::decode(&request_hash)
+        .unwrap_or_default()
+        .try_into()
+        .unwrap_or([0u8; 32]);
+
     build_fast_lane_response(
         &mut body,
         payload,
@@ -276,6 +277,8 @@ pub(in crate::proxy) async fn handle_fast_lane(
         &ev,
         &vault,
         &anon_meta,
+        store_key,
+        &req_hash_bytes,
     )
     .await
 }
@@ -292,6 +295,8 @@ pub(in crate::proxy) async fn build_fast_lane_response(
     ev: &crate::types::EvidencePack,
     vault: &Option<Vault>,
     anon_meta: &Option<crate::anonymizer::AuditMeta>,
+    store_key: &str,
+    req_hash: &[u8; 32],
 ) -> Result<Response, ProxyError> {
     let message = format!(
         "Here is a cryptographically attested financial summary:\n\n{}",
@@ -316,6 +321,26 @@ pub(in crate::proxy) async fn build_fast_lane_response(
         .await
         .context("forward FastLane request to LLM backend")
         .map_err(ProxyError::Internal)?;
+
+    // Record Merkle leaf for this FastLane request.
+    {
+        let resp_bytes = serde_json::to_vec(&resp_body).unwrap_or_default();
+        let resp_hash: [u8; 32] = Sha256::digest(&resp_bytes).into();
+        let provider = match state.config.llm_provider.as_str() {
+            "anthropic" => "anthropic",
+            "gemini" => "gemini",
+            _ => "openai",
+        };
+        session::record_leaf(
+            &state.session_store,
+            &state.session_db,
+            store_key,
+            req_hash,
+            &resp_hash,
+            provider,
+            "fast",
+        ).await;
+    }
 
     // Strip _zemtik_resolved_model from resp_body; inject into zemtik_meta after it exists (D7).
     // zemtik_meta is created later via entry().or_insert_with(), so save the value now.

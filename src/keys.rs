@@ -5,11 +5,10 @@ use std::path::Path;
 use std::os::unix::fs::OpenOptionsExt;
 
 use anyhow::Context;
-use babyjubjub_rs::PrivateKey;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use hkdf::Hkdf;
 use rand::Rng;
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 
 /// Derive an ed25519 manifest-signing keypair from `bank_sk` seed bytes via HKDF-SHA256.
 ///
@@ -31,13 +30,43 @@ pub fn derive_manifest_signing_keypair(seed: &[u8; 32]) -> anyhow::Result<(Signi
     Ok((signing_key, verifying_key))
 }
 
-/// Load the bank's signing key from `keys_dir/bank_sk`, or generate and persist
-/// a fresh 32-byte random key if the file doesn't exist.
+/// Load the bank signing key from `keys_dir` and derive the ed25519 session signing keypair.
+/// Returns: (SigningKey, key_id_hex, signing_host, generated_at_rfc3339).
+///
+/// Used by both proxy/mod.rs (session recording) and receipt_mode.rs (receipt proxy).
+/// Extracted to avoid the DRY violation where both previously contained identical logic.
+pub fn load_signing_key_context(keys_dir: &Path) -> anyhow::Result<(ed25519_dalek::SigningKey, String, String, String)> {
+    let seed = load_or_generate_key(keys_dir)
+        .context("load or generate bank signing key")?;
+    let (signing_key, verifying_key) = derive_manifest_signing_keypair(&seed)
+        .context("derive manifest signing keypair")?;
+    let key_id = hex::encode(Sha256::digest(verifying_key.as_bytes()));
+    let host = std::process::Command::new("hostname")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .unwrap_or_else(|_| "unknown".to_owned());
+    let key_path = keys_dir.join("bank_sk");
+    let generated_at = std::fs::metadata(&key_path)
+        .and_then(|m| m.modified())
+        .map(|t| {
+            use chrono::{DateTime, Utc};
+            let dt: DateTime<Utc> = t.into();
+            dt.to_rfc3339()
+        })
+        .unwrap_or_else(|_| chrono::Utc::now().to_rfc3339());
+    Ok((signing_key, key_id, host, generated_at))
+}
+
+/// Load the bank's signing key seed from `keys_dir/bank_sk`, or generate and persist
+/// a fresh 32-byte random seed if the file doesn't exist.
+///
+/// Returns the raw 32-byte seed. The Ed25519 signing key is derived from this seed
+/// via HKDF in `load_signing_key_context` or `derive_manifest_signing_keypair`.
 ///
 /// Thread-safe: uses `O_CREAT|O_EXCL` as the exclusive creation mutex so at most
 /// one writer ever holds the file open. If the file exists but is still being
 /// written (0 bytes in the TOCTOU window), the reader retries up to 10 times.
-pub fn load_or_generate_key(keys_dir: &Path) -> anyhow::Result<PrivateKey> {
+pub fn load_or_generate_key(keys_dir: &Path) -> anyhow::Result<[u8; 32]> {
     std::fs::create_dir_all(keys_dir)
         .with_context(|| format!("create keys directory {}", keys_dir.display()))?;
 
@@ -53,8 +82,7 @@ pub fn load_or_generate_key(keys_dir: &Path) -> anyhow::Result<PrivateKey> {
         Ok(mut f) => {
             // We won the creation race — write the seed, clean up on failure.
             match f.write_all(&seed) {
-                Ok(()) => PrivateKey::import(seed.to_vec())
-                    .map_err(|e| anyhow::anyhow!("import generated key: {}", e)),
+                Ok(()) => Ok(seed),
                 Err(e) => {
                     let _ = std::fs::remove_file(&key_path);
                     Err(e).with_context(|| format!("write key to {}", key_path.display()))
@@ -69,9 +97,8 @@ pub fn load_or_generate_key(keys_dir: &Path) -> anyhow::Result<PrivateKey> {
                 let bytes = std::fs::read(&key_path)
                     .with_context(|| format!("read key from {}", key_path.display()))?;
                 if bytes.len() == 32 {
-                    return PrivateKey::import(bytes).map_err(|e| {
-                        anyhow::anyhow!("import key from {}: {}", key_path.display(), e)
-                    });
+                    return bytes.as_slice().try_into()
+                        .with_context(|| format!("key slice from {}", key_path.display()));
                 }
                 if bytes.len() > 32 {
                     anyhow::bail!(

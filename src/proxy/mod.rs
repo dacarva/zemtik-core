@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -14,7 +13,7 @@ use tower_http::cors::CorsLayer;
 use uuid::Uuid;
 
 use constant_time_eq::constant_time_eq;
-use crate::config::{AggFn, AppConfig, RewriterConfig, ZemtikMode};
+use crate::config::{AppConfig, RewriterConfig, ZemtikMode};
 use crate::intent::{IntentBackend, IntentError};
 use crate::llm_backend::LlmBackend;
 use crate::provider_registry::ProviderRegistry;
@@ -23,30 +22,33 @@ use crate::types::{
     RequestedMode, RewriteMethod, Route,
     ZemtikErrorCode,
 };
-use crate::{db, intent, intent_embed, keys, prover, receipts, rewriter, router};
+use crate::{db, intent, intent_embed, keys, receipts, rewriter, router};
 use crate::anonymizer::{AnonymizerGrpcClient, Vault, new_vault_store, build_channel, check_sidecar_health, SidecarHealth};
 
 mod state;
 pub(crate) use state::ProxyState;
-#[allow(unused_imports)]
-pub(crate) use state::ZkPipelineResult;
 
 mod lanes;
 pub(crate) use lanes::fast::run_fast_lane_engine;
-pub(crate) use lanes::zk::{run_zk_pipeline, run_avg_pipeline};
 use lanes::fast::handle_fast_lane;
-use lanes::zk::handle_zk_slow_lane;
 use lanes::general::handle_general_lane;
 
 mod ui;
 
 mod handlers;
-use handlers::{handle_verify, handle_receipts_list, handle_models, handle_health, handle_passthrough, handle_public_key, handle_anonymize_preview};
+use handlers::{handle_verify, handle_receipts_list, handle_models, handle_health, handle_passthrough, handle_public_key, handle_anonymize_preview, handle_messages};
+
+pub(crate) mod session;
 
 /// Build the Axum router with all state wired up. Extracted from `run_proxy()` so
 /// integration tests can spin up a server on an ephemeral port without binding to a
 /// real address or requiring nargo/bb on PATH.
 pub async fn build_proxy_router(config: AppConfig) -> anyhow::Result<Router> {
+    let (router, _state) = build_proxy_router_with_state(config).await?;
+    Ok(router)
+}
+
+async fn build_proxy_router_with_state(config: AppConfig) -> anyhow::Result<(Router, Arc<ProxyState>)> {
     // Fail fast: schema_config.json is required for proxy mode routing.
     if config.schema_config.is_none() {
         anyhow::bail!(
@@ -62,11 +64,6 @@ pub async fn build_proxy_router(config: AppConfig) -> anyhow::Result<Router> {
     // Validate sensitivity values
     crate::config::validate_schema_config(config.schema_config.as_ref().unwrap(), false)
         .context("validate schema_config")?;
-
-    // Circuit validation — skipped when skip_circuit_validation=true (Docker / tests without nargo/bb).
-    if !config.skip_circuit_validation {
-        prover::validate_circuit_dir(&config.circuit_dir).context("circuit directory validation")?;
-    }
 
     // D8: hard startup error — rewriter calls OpenAI internally; incompatible with Anthropic/Gemini
     if config.query_rewriter_enabled && (config.llm_provider == "anthropic" || config.llm_provider == "gemini") {
@@ -175,39 +172,15 @@ pub async fn build_proxy_router(config: AppConfig) -> anyhow::Result<Router> {
     // Initialize ledger DB (in-memory, seeded) for FastLane reads.
     let ledger_conn = db::init_ledger_sqlite().context("init ledger DB for FastLane")?;
 
-    // Load (or generate) the bank signing key once at startup.
-    let signing_key = keys::load_or_generate_key(&config.keys_dir)
-        .context("load or generate signing key")?;
-    let signing_key_bytes = signing_key.key.to_vec();
+    // Load session signing key context (HKDF-SHA256 over bank_sk seed).
+    // session_signing_key is also used for FastLane Ed25519 attestation.
+    let (session_signing_key, session_signing_key_id, session_signing_key_host, session_signing_key_generated_at) =
+        keys::load_signing_key_context(&config.keys_dir)
+            .context("load session signing key context")?;
 
-    // Derive ed25519 manifest signing key and compute key fingerprint.
-    let (ed25519_manifest_pub_hex, manifest_key_id) = {
-        let seed: [u8; 32] = signing_key_bytes.as_slice().try_into()
-            .context("bank_sk must be exactly 32 bytes")?;
-        let (_, verifying_key) = keys::derive_manifest_signing_keypair(&seed)
-            .context("derive manifest signing keypair at startup")?;
-        let pub_hex = hex::encode(verifying_key.as_bytes());
-        // Fingerprint: SHA-256 of the raw 32-byte public key (not the hex string).
-        // Standard practice: auditors independently compute fingerprint from raw key bytes.
-        let key_id = hex::encode(sha2::Sha256::digest(verifying_key.as_bytes()));
-        (pub_hex, key_id)
-    };
-
-    // Precompute BabyJubJub public key at startup to avoid per-request scalar multiplication
-    // on the GET /public-key endpoint.
-    let (bjj_pub_x, bjj_pub_y) = match babyjubjub_rs::PrivateKey::import(signing_key_bytes.clone()) {
-        Ok(sk) => {
-            let pk = sk.public();
-            (pk.x.to_string(), pk.y.to_string())
-        }
-        Err(e) => {
-            anyhow::bail!("[STARTUP] Failed to derive BabyJubJub public key: {}", e);
-        }
-    };
-
-    let mut pipeline_locks = HashMap::new();
-    pipeline_locks.insert(AggFn::Sum, tokio::sync::Mutex::new(()));
-    pipeline_locks.insert(AggFn::Count, tokio::sync::Mutex::new(()));
+    // Derive manifest key fields from session_signing_key (single key load).
+    let manifest_key_id = session_signing_key_id.clone();
+    let ed25519_manifest_pub_hex = hex::encode(session_signing_key.verifying_key().as_bytes());
 
     // Initialize tunnel-mode-specific fields.
     let (tunnel_semaphore, tunnel_audit_db) = if config.mode == ZemtikMode::Tunnel {
@@ -266,14 +239,21 @@ pub async fn build_proxy_router(config: AppConfig) -> anyhow::Result<Router> {
         ProviderRegistry::build(&config, http_client)?
     };
 
+    // Open a second connection to the same receipts.db for session leaf/receipt writes.
+    // SQLite allows multiple connections; the v11 migration has already created the tables.
+    // Enable WAL mode so concurrent writes (expiry task + request handlers) don't
+    // return SQLITE_BUSY, which would cause silent leaf drops.
+    let session_db_conn = receipts::open_receipts_db(&config.receipts_db_path)
+        .context("open session DB connection")?;
+    session_db_conn
+        .execute_batch("PRAGMA journal_mode=WAL;")
+        .context("enable WAL mode on session DB")?;
+
     let state = Arc::new(ProxyState {
         http_client: reqwest::Client::new(),
-        pipeline_locks,
-        avg_pipeline_lock: tokio::sync::Mutex::new(()),
         receipts_db: std::sync::Mutex::new(receipts_conn),
         ledger_db: std::sync::Mutex::new(ledger_conn),
         config: Arc::clone(&config),
-        signing_key_bytes,
         schema_config_hash,
         intent_backend,
         llm_backend,
@@ -288,8 +268,6 @@ pub async fn build_proxy_router(config: AppConfig) -> anyhow::Result<Router> {
         general_max_rpm: config.general_max_rpm,
         ed25519_manifest_pub_hex,
         manifest_key_id,
-        bjj_pub_x,
-        bjj_pub_y,
         public_url: config.public_url.clone(),
         vault_store: new_vault_store(),
         anonymizer_client: if config.anonymizer_enabled {
@@ -303,6 +281,13 @@ pub async fn build_proxy_router(config: AppConfig) -> anyhow::Result<Router> {
         } else {
             None
         },
+        session_store: session::new_session_store(),
+        session_db: std::sync::Mutex::new(session_db_conn),
+        session_signing_key,
+        session_signing_key_id,
+        session_signing_key_host,
+        session_signing_key_generated_at,
+        proxy_started_at: std::time::Instant::now(),
     });
 
     // Spawn background vault TTL eviction task (runs every 60s, evicts entries > TTL).
@@ -354,6 +339,7 @@ pub async fn build_proxy_router(config: AppConfig) -> anyhow::Result<Router> {
         axum::http::HeaderName::from_static("x-zemtik-receipt-id"),
         axum::http::HeaderName::from_static("x-zemtik-bundle-id"),
         axum::http::HeaderName::from_static("x-zemtik-verify-url"),
+        axum::http::HeaderName::from_static("x-zemtik-leaf-index"),
     ];
     let cors = if config.cors_origins.iter().any(|o| o == "*") {
         CorsLayer::new()
@@ -374,15 +360,60 @@ pub async fn build_proxy_router(config: AppConfig) -> anyhow::Result<Router> {
             .expose_headers(exposed_headers)
     };
 
+    // Spawn background session expiry task (60s tick).
+    {
+        let state_clone = Arc::clone(&state);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                // Collect (key, Arc) pairs while holding the map lock, then
+                // release the map lock before calling try_lock on each inner
+                // session — avoids holding both locks simultaneously.
+                let candidates: Vec<(String, _)> = {
+                    let map = state_clone.session_store.lock().await;
+                    map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+                };
+                let expired_keys: Vec<String> = candidates
+                    .into_iter()
+                    .filter_map(|(k, sess_arc)| {
+                        if let Ok(sess) = sess_arc.try_lock() {
+                            if sess.idle_duration() >= session::IDLE_TIMEOUT || sess.age() >= session::MAX_AGE {
+                                Some(k)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                for key in expired_keys {
+                    session::close_and_sign(
+                        &state_clone.session_store,
+                        &state_clone.session_db,
+                        &key,
+                        &state_clone.session_signing_key,
+                        &state_clone.session_signing_key_id,
+                        &state_clone.session_signing_key_host,
+                        &state_clone.session_signing_key_generated_at,
+                    ).await;
+                }
+            }
+        });
+    }
+
     let app = match config.mode {
         ZemtikMode::Standard => Router::new()
             .route("/health", get(handle_health))
             .route("/public-key", get(handle_public_key))
             .route("/v1/chat/completions", post(handle_chat_completions))
+            .route("/v1/messages", post(handle_messages))
             .route("/v1/models", get(handle_models))
             .route("/v1/anonymize/preview", post(handle_anonymize_preview))
             .route("/receipts", get(handle_receipts_list))
             .route("/verify/{id}", get(handle_verify))
+            .route("/receipt/status", get(session::handle_receipt_status))
+            .route("/receipt/latest", get(session::handle_receipt_latest))
             .route("/{*path}", any(handle_passthrough)),
         ZemtikMode::Tunnel => Router::new()
             .route("/health", get(handle_health))
@@ -395,19 +426,13 @@ pub async fn build_proxy_router(config: AppConfig) -> anyhow::Result<Router> {
             .route("/tunnel/summary", get(crate::tunnel::handle_summary))
             .route("/receipts", get(handle_receipts_list))
             .route("/verify/{id}", get(handle_verify))
+            .route("/receipt/status", get(session::handle_receipt_status))
+            .route("/receipt/latest", get(session::handle_receipt_latest))
             .route("/{*path}", any(crate::tunnel::handle_tunnel_passthrough)),
-        // Receipt mode uses a separate proxy (run_receipt_proxy) — this function
-        // should never be called with Receipt mode. Return an explicit error
-        // instead of panicking so callers get a recoverable failure.
-        ZemtikMode::Receipt => {
-            return Err(anyhow::anyhow!(
-                "build_proxy_router is unavailable in ZEMTIK_MODE=receipt — use receipt_mode::run_receipt_proxy"
-            ));
-        }
     };
-    let app = app.layer(cors).with_state(state);
+    let app = app.layer(cors).with_state(Arc::clone(&state));
 
-    Ok(app)
+    Ok((app, state))
 }
 
 /// Entry point for proxy mode. Starts Axum on the configured port.
@@ -428,7 +453,7 @@ pub async fn run_proxy(config: AppConfig) -> anyhow::Result<()> {
         );
     }
 
-    let app = build_proxy_router(config).await?;
+    let (app, state) = build_proxy_router_with_state(config).await?;
     let listener = tokio::net::TcpListener::bind(&addr).await?;
 
     println!("╔══════════════════════════════════════════════════╗");
@@ -448,7 +473,7 @@ pub async fn run_proxy(config: AppConfig) -> anyhow::Result<()> {
     } else {
         println!("[PROXY] Listening on http://{}", addr);
         println!(
-            "[PROXY] Intercepts POST /v1/chat/completions → ZK pipeline → forwards to OpenAI"
+            "[PROXY] Intercepts POST /v1/chat/completions → FastLane attestation → forwards to OpenAI"
         );
         println!(
             "[PROXY] Point your app to http://{} instead of api.openai.com",
@@ -461,11 +486,58 @@ pub async fn run_proxy(config: AppConfig) -> anyhow::Result<()> {
         println!();
     }
 
-    axum::serve(listener, app).await?;
+    // Serve until SIGINT (Ctrl+C) or SIGTERM (docker stop / systemd).
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            #[cfg(unix)]
+            {
+                use tokio::signal::unix::{signal, SignalKind};
+                let mut sigterm = signal(SignalKind::terminate()).ok();
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = async {
+                        if let Some(ref mut s) = sigterm {
+                            s.recv().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {}
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                tokio::signal::ctrl_c().await.ok();
+            }
+        })
+        .await?;
+
+    // Drain all active sessions (5s budget).
+    eprintln!("[PROXY] Draining active sessions before shutdown...");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        async {
+            let keys: Vec<String> = {
+                let map = state.session_store.lock().await;
+                map.keys().cloned().collect()
+            };
+            for key in keys {
+                session::close_and_sign(
+                    &state.session_store,
+                    &state.session_db,
+                    &key,
+                    &state.session_signing_key,
+                    &state.session_signing_key_id,
+                    &state.session_signing_key_host,
+                    &state.session_signing_key_generated_at,
+                ).await;
+            }
+        }
+    ).await.ok();
+
     Ok(())
 }
 
-/// Intercept /v1/chat/completions: extract intent → route → FastLane or ZK pipeline.
+/// Intercept /v1/chat/completions: extract intent → route → FastLane or GeneralLane.
 async fn handle_chat_completions(
     State(state): State<Arc<ProxyState>>,
     headers: HeaderMap,
@@ -905,7 +977,6 @@ async fn handle_chat_completions(
                     }
                     return match route {
                         Route::FastLane => handle_fast_lane(state, body, api_key, request_hash, prompt_hash, resolved, effective_client_id, total_start, anonymizer_vault.clone(), anonymizer_meta.clone()).await,
-                        Route::ZkSlowLane => handle_zk_slow_lane(state, body, headers, api_key, request_hash, prompt_hash, prompt.clone(), resolved, effective_client_id, total_start, anonymizer_vault.clone(), anonymizer_meta.clone()).await,
                         Route::GeneralLane => unreachable!("decide_route never returns GeneralLane"),
                     };
                 }
@@ -961,7 +1032,6 @@ async fn handle_chat_completions(
                                 }
                                 return match route {
                                     Route::FastLane => handle_fast_lane(state, body, api_key, request_hash, prompt_hash, r, effective_client_id, total_start, anonymizer_vault.clone(), anonymizer_meta.clone()).await,
-                                    Route::ZkSlowLane => handle_zk_slow_lane(state, body, headers, api_key, request_hash, prompt_hash, prompt.clone(), r, effective_client_id, total_start, anonymizer_vault.clone(), anonymizer_meta.clone()).await,
                                     Route::GeneralLane => unreachable!("decide_route never returns GeneralLane"),
                                 };
                             }
@@ -1074,12 +1144,9 @@ async fn handle_chat_completions(
         Route::FastLane => {
             handle_fast_lane(state, body, api_key, request_hash, prompt_hash, intent_result, effective_client_id, total_start, anonymizer_vault.clone(), anonymizer_meta.clone()).await
         }
-        Route::ZkSlowLane => {
-            handle_zk_slow_lane(state, body, headers, api_key, request_hash, prompt_hash, prompt, intent_result, effective_client_id, total_start, anonymizer_vault.clone(), anonymizer_meta.clone()).await
-        }
         Route::GeneralLane => {
             // GeneralLane variant is never produced by decide_route (it only returns
-            // FastLane or ZkSlowLane for successfully resolved intents). Handled defensively.
+            // FastLane for successfully resolved intents). Handled defensively.
             handle_general_lane(state, body, api_key, prompt, prompt_hash, None, total_start, anonymizer_vault.clone(), anonymizer_meta.clone()).await
         }
     }
@@ -1141,7 +1208,7 @@ fn rewriting_disabled_400() -> Response {
         .into_response()
 }
 
-/// HTTP 400 for stream:true sent to a data lane (FastLane or ZK SlowLane).
+/// HTTP 400 for stream:true sent to a data lane (FastLane).
 /// Separate from the entry guard so rewriter dispatch paths can also call it.
 fn streaming_not_supported_for_data_lane() -> Response {
     (
@@ -1158,26 +1225,6 @@ fn streaming_not_supported_for_data_lane() -> Response {
     )
         .into_response()
 }
-
-/// Compute the BN254 Fr field element encoding of a user prompt for circuit public input #6.
-///
-/// Spec: SHA-256(prompt_bytes) → mask top 3 bits (AND 0x1f on byte 0) → "0x<64 hex chars>"
-///
-/// Masking top 3 bits guarantees the value is strictly less than the BN254 Fr modulus p
-/// (p ≈ 0x30644e72... — first byte 0x30 means any value with byte[0] ≤ 0x1f is < p).
-/// Using 0x3f (2 bits) is insufficient: values 0x31...–0x3f... would exceed p and be
-/// silently reduced mod p by the proving backend, creating a verifier/prover mismatch.
-///
-/// Independent verification:
-///   Python: import hashlib; h = hashlib.sha256(prompt.encode()).digest(); h = bytes([h[0]&0x1f]) + h[1:]; print("0x" + h.hex())
-pub fn compute_prompt_hash_field(prompt: &str) -> String {
-    let hash = Sha256::digest(prompt.as_bytes());
-    let mut buf: [u8; 32] = hash.into();
-    buf[0] &= 0x1f; // clear top 3 bits → guaranteed < BN254 Fr modulus
-    format!("0x{}", hex::encode(buf))
-}
-
-
 
 // ---------------------------------------------------------------------------
 // Shared streaming helpers (used by GeneralLane and tunnel mode)
@@ -1201,19 +1248,30 @@ pub(crate) fn is_hop_by_hop(header: &str) -> bool {
 
 /// Forward an already-obtained upstream SSE response to the client.
 /// Single-consumer variant (no FORK2 tee). Used by GeneralLane streaming passthrough.
-pub(crate) async fn stream_openai_passthrough(upstream: reqwest::Response) -> Response {
+///
+/// Returns the Response AND a oneshot Receiver that resolves to the SHA-256 hash
+/// of all bytes sent to the client. The receiver fires when the stream ends.
+/// On mid-stream error: the receiver is dropped (Err side) — callers should skip
+/// leaf recording if `rx.await` returns Err.
+pub(crate) async fn stream_openai_passthrough(
+    upstream: reqwest::Response,
+) -> (Response, tokio::sync::oneshot::Receiver<[u8; 32]>) {
     use axum::body::Body;
     use bytes::Bytes;
     use futures_util::StreamExt;
+    use sha2::{Digest, Sha256};
     use tokio_stream::wrappers::ReceiverStream;
 
     let status = upstream.status();
     let resp_headers = upstream.headers().clone();
     let (chunk_tx, chunk_rx) =
         tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(1024);
+    let (hash_tx, hash_rx) = tokio::sync::oneshot::channel::<[u8; 32]>();
 
     tokio::spawn(async move {
         let mut byte_stream = upstream.bytes_stream();
+        let mut hasher = Sha256::new();
+        let mut ok = true;
         // Per-chunk timeout: if no data arrives within 60s, treat as a stalled
         // connection and terminate the stream to free the connection pool entry.
         loop {
@@ -1224,10 +1282,12 @@ pub(crate) async fn stream_openai_passthrough(upstream: reqwest::Response) -> Re
             .await
             {
                 Ok(Some(Ok(chunk))) => {
+                    hasher.update(&chunk);
                     let _ = chunk_tx.send(Ok(chunk)).await;
                 }
                 Ok(Some(Err(e))) => {
                     let _ = chunk_tx.send(Err(std::io::Error::other(e.to_string()))).await;
+                    ok = false;
                     break;
                 }
                 Ok(None) => break, // stream complete
@@ -1236,10 +1296,16 @@ pub(crate) async fn stream_openai_passthrough(upstream: reqwest::Response) -> Re
                     let _ = chunk_tx
                         .send(Err(std::io::Error::other("upstream stream timed out after 60s")))
                         .await;
+                    ok = false;
                     break;
                 }
             }
         }
+        if ok {
+            let hash: [u8; 32] = hasher.finalize().into();
+            let _ = hash_tx.send(hash);
+        }
+        // If !ok: hash_tx is dropped → receiver gets Err → caller skips leaf recording
     });
 
     let stream = ReceiverStream::new(chunk_rx);
@@ -1249,15 +1315,18 @@ pub(crate) async fn stream_openai_passthrough(upstream: reqwest::Response) -> Re
             builder = builder.header(k, v);
         }
     }
-    builder
+    let response = builder
         .body(Body::from_stream(stream))
-        .unwrap_or_else(|_| Response::new(axum::body::Body::empty()))
+        .unwrap_or_else(|_| Response::new(axum::body::Body::empty()));
+
+    (response, hash_rx)
 }
 
 // ---------------------------------------------------------------------------
 // Error type: typed variants for 500 (Internal) and 504 (Timeout)
 // ---------------------------------------------------------------------------
 
+#[allow(dead_code)] // Timeout and UnprocessableEntity constructed only in tests
 pub(crate) enum ProxyError {
     Internal(anyhow::Error),
     Timeout(String),
@@ -1384,56 +1453,4 @@ mod proxy_error_tests {
         );
     }
 
-    // ── compute_prompt_hash_field tests ──────────────────────────────────────
-
-    /// Known-answer test: SHA-256("hello world") with top-3 bits masked must produce
-    /// a stable hex output. Pins the derivation spec across refactors.
-    #[test]
-    fn test_compute_prompt_hash_field_known_answer() {
-        // SHA-256("hello world") = b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9
-        // byte[0] = 0xb9 = 0b10111001; after &= 0x1f: 0b00011001 = 0x19
-        // Full expected: 0x194d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9
-        let result = compute_prompt_hash_field("hello world");
-        assert_eq!(
-            result,
-            "0x194d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9",
-            "SHA-256('hello world') with 0x1f mask must match known-answer value"
-        );
-        // Redundant checks kept for clarity.
-        assert!(result.starts_with("0x"), "must be 0x-prefixed hex");
-        assert_eq!(result.len(), 66, "must be 0x + 64 hex chars (32 bytes)");
-        // Top-3-bits mask: byte[0] & 0xe0 must be zero (bits 7, 6, 5 clear).
-        let first_byte = u8::from_str_radix(&result[2..4], 16).expect("valid hex");
-        assert_eq!(first_byte & 0xe0, 0, "top 3 bits of field element must be clear (BN254 Fr safety)");
-    }
-
-    /// Empty string produces a valid, non-zero field element (SHA-256 of empty = non-zero).
-    #[test]
-    fn test_compute_prompt_hash_field_empty_string_is_nonzero() {
-        let result = compute_prompt_hash_field("");
-        assert!(result.starts_with("0x"), "must be 0x-prefixed hex");
-        // SHA-256("") = e3b0c44298... — byte[0] = 0xe3 & 0x1f = 0x03 (non-zero)
-        assert_ne!(result, "0x0000000000000000000000000000000000000000000000000000000000000000",
-            "SHA-256 of empty string is never zero");
-        // Top 3 bits must still be clear.
-        let first_byte = u8::from_str_radix(&result[2..4], 16).expect("valid hex");
-        assert_eq!(first_byte & 0xe0, 0, "top 3 bits must be clear for BN254 Fr safety");
-    }
-
-    /// Different prompts produce different field values (no collision in test vectors).
-    #[test]
-    fn test_compute_prompt_hash_field_different_prompts_differ() {
-        let h1 = compute_prompt_hash_field("what is the total aws spend for Q1 2024?");
-        let h2 = compute_prompt_hash_field("count transactions for client 123");
-        assert_ne!(h1, h2, "different prompts must produce different field values");
-    }
-
-    /// Same prompt always produces the same field value (deterministic).
-    #[test]
-    fn test_compute_prompt_hash_field_deterministic() {
-        let prompt = "show me the quarterly revenue breakdown";
-        let h1 = compute_prompt_hash_field(prompt);
-        let h2 = compute_prompt_hash_field(prompt);
-        assert_eq!(h1, h2, "same prompt must always produce same field value");
-    }
 }

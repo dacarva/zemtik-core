@@ -20,7 +20,7 @@ fn extract_table_from_summary(s: &str) -> Option<String> {
 }
 
 /// Render the receipt detail page for a single audit record.
-pub(in crate::proxy) fn render_verify_page(r: &receipts::Receipt, readable: Option<&serde_json::Value>) -> String {
+pub(in crate::proxy) fn render_verify_page(r: &receipts::Receipt) -> String {
     let (badge_color, status_label) = match r.proof_status.as_str() {
         s if s.starts_with("VALID") => ("#22c55e", "VALID"),
         "FAST_LANE_ATTESTED" => ("#3b82f6", "FAST LANE ATTESTED"),
@@ -35,7 +35,7 @@ pub(in crate::proxy) fn render_verify_page(r: &receipts::Receipt, readable: Opti
         _ => "Audit evidence — no raw records were transmitted to the LLM",
     };
 
-    // Parse evidence_json for richer data (v9+). Fall back to ZK bundle readable inputs.
+    // Parse evidence_json for richer data (v9+).
     let ev: Option<serde_json::Value> = r.evidence_json
         .as_deref()
         .and_then(|s| serde_json::from_str(s).ok());
@@ -45,10 +45,6 @@ pub(in crate::proxy) fn render_verify_page(r: &receipts::Receipt, readable: Opti
         .and_then(|v| v.get("aggregate"))
         .and_then(|v| v.as_i64())
         .map(format_currency)
-        .or_else(|| readable
-            .and_then(|v| v.get("verified_aggregate"))
-            .and_then(|v| v.as_u64())
-            .map(|n| format_currency(n as i64)))
         .unwrap_or_else(|| "—".to_owned());
 
     let table_display = ev
@@ -60,10 +56,6 @@ pub(in crate::proxy) fn render_verify_page(r: &receipts::Receipt, readable: Opti
                 .and_then(|v| v.as_str())
                 .and_then(extract_table_from_summary)
         })
-        .or_else(|| readable
-            .and_then(|v| v.get("category_name"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_owned()))
         .unwrap_or_else(|| "—".to_owned());
 
     let engine_label = ev
@@ -248,8 +240,7 @@ pub(in crate::proxy) fn render_verify_page(r: &receipts::Receipt, readable: Opti
 {evidence_json_pretty}
 
 <p class="footer">
-  Verify this receipt independently: <code>zemtik verify &lt;bundle.zip&gt;</code> (ZK SlowLane only)<br>
-  Requires only the <code>bb</code> binary (Barretenberg ≥ v4).
+  Receipts carry an Ed25519 attestation. Verify the signing key via <code>GET /health</code>.
 </p>
 </body>
 </html>"#,

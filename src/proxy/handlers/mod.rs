@@ -7,13 +7,14 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::Json;
 use chrono::Utc;
 use serde_json::Value;
+use sha2::Digest;
 use uuid::Uuid;
 
 use constant_time_eq::constant_time_eq;
 use crate::anonymizer::{build_channel, check_sidecar_health, SidecarHealth};
 use crate::proxy::state::ProxyState;
 use crate::proxy::ui::{render_verify_page, render_receipts_list, render_not_found};
-use crate::proxy::ProxyError;
+use crate::proxy::{ProxyError, session};
 use crate::receipts;
 
 /// Serve the /verify/:id page — server-rendered HTML receipt.
@@ -31,24 +32,9 @@ pub(super) async fn handle_verify(
     match receipt {
         None => Ok((StatusCode::NOT_FOUND, Html(render_not_found(&id))).into_response()),
         Some(r) => {
-            let readable = read_public_inputs_from_bundle(r.bundle_path.clone()).await;
-            Ok(Html(render_verify_page(&r, readable.as_ref())).into_response())
+            Ok(Html(render_verify_page(&r)).into_response())
         }
     }
-}
-
-async fn read_public_inputs_from_bundle(bundle_path: String) -> Option<serde_json::Value> {
-    tokio::task::spawn_blocking(move || {
-        let file = std::fs::File::open(&bundle_path).ok()?;
-        let mut archive = zip::ZipArchive::new(file).ok()?;
-        let mut entry = archive.by_name("public_inputs_readable.json").ok()?;
-        let mut bytes = Vec::new();
-        std::io::Read::read_to_end(&mut entry, &mut bytes).ok()?;
-        serde_json::from_slice::<serde_json::Value>(&bytes).ok()
-    })
-    .await
-    .ok()
-    .flatten()
 }
 
 /// Serve the /receipts page — browseable HTML list of all receipts.
@@ -159,7 +145,6 @@ pub(super) async fn handle_health(State(state): State<Arc<ProxyState>>) -> impl 
         let mode_str = match state.config.mode {
             crate::config::ZemtikMode::Tunnel => "tunnel",
             crate::config::ZemtikMode::Standard => "standard",
-            crate::config::ZemtikMode::Receipt => "receipt",
         };
         obj.insert("mode".to_string(), serde_json::json!(mode_str));
         obj.insert("llm_provider".to_string(), serde_json::json!(state.config.llm_provider));
@@ -229,10 +214,7 @@ pub(super) async fn handle_health(State(state): State<Arc<ProxyState>>) -> impl 
                 "row_count": t.row_count,
                 "warnings": t.warnings,
             })).collect::<Vec<_>>(),
-            "zk_tools": {
-                "nargo": sv.zk_tools.nargo,
-                "bb": sv.zk_tools.bb,
-            }
+            // zk_tools removed in v0.25.0: ZK SlowLane deleted, nargo/bb no longer required.
         });
         obj.insert("schema_validation".to_string(), sv_json);
     }
@@ -258,23 +240,17 @@ pub(super) async fn handle_passthrough() -> impl IntoResponse {
 /// GET /public-key — unauthenticated. No rate limit implemented (public keys are safe to expose).
 /// TODO: add per-IP rate limiting via governor if abuse is observed.
 ///
-/// Returns the ed25519 manifest signing public key and the BabyJubJub public key.
-/// Both derive from the same `bank_sk` seed via different algorithms.
-///   ed25519_manifest_pub — signs manifest.json in every v3 bundle
-///   babyjubjub_pub_x/y  — used for FastLane attestations (not ZK proofs)
+/// Returns the Ed25519 public key used for FastLane attestation and session signing.
+/// Derives from the same `bank_sk` seed via HKDF ("zemtik-manifest-signing-v1").
 ///
-/// Third-party auditors use this to independently verify bundle signatures without
-/// needing bb or nargo installed. See docs/ZK_CIRCUITS.md#independent-verification.
+/// Third-party auditors use this to independently verify attestation signatures
+/// without needing bb or nargo installed. ZK circuits were removed in v0.25.0.
 pub(super) async fn handle_public_key(State(state): State<Arc<ProxyState>>) -> impl IntoResponse {
-    // Both keys are precomputed at startup to avoid per-request scalar multiplication.
     Json(serde_json::json!({
-        "ed25519_manifest_pub": state.ed25519_manifest_pub_hex,
-        "manifest_key_id": state.manifest_key_id,
-        "babyjubjub_pub_x": state.bjj_pub_x,
-        "babyjubjub_pub_y": state.bjj_pub_y,
+        "ed25519_pub": state.ed25519_manifest_pub_hex,
+        "key_id": state.manifest_key_id,
         "algorithm": "ed25519",
-        "curve": "babyjubjub",
-        "_note": "ed25519_manifest_pub signs bundle manifests. babyjubjub_pub_x/y signs FastLane attestations. Both derive from the same bank_sk root via different algorithms.",
+        "_note": "ed25519_pub signs FastLane attestations and session Merkle roots. BabyJubJub removed in v0.25.0.",
         "created_at": chrono::Utc::now().to_rfc3339()
     }))
 }
@@ -401,4 +377,134 @@ pub(super) async fn handle_anonymize_preview(
             ).into_response())
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// POST /v1/messages — Anthropic-compatible passthrough with Merkle leaf recording
+// ---------------------------------------------------------------------------
+
+/// Handle POST /v1/messages — Anthropic-compatible passthrough with leaf recording.
+/// Forwards the request to the configured Anthropic base URL and records a Merkle leaf.
+pub(super) async fn handle_messages(
+    State(state): State<Arc<ProxyState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Response, ProxyError> {
+    // Authenticate: validate bearer token against ZEMTIK_PROXY_API_KEY (same check as
+    // /v1/chat/completions for anthropic/gemini providers).
+    if let Some(expected) = state.config.proxy_api_key.as_deref().filter(|k| !k.is_empty()) {
+        let provided = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "))
+            .unwrap_or("");
+        if !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
+            return Ok((
+                axum::http::StatusCode::UNAUTHORIZED,
+                axum::Json(serde_json::json!({"error": {"type": "authentication_error", "message": "Invalid ZEMTIK_PROXY_API_KEY"}})),
+            ).into_response());
+        }
+    }
+
+    let body_json: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return Ok((
+                axum::http::StatusCode::BAD_REQUEST,
+                axum::Json(serde_json::json!({"error": {"type": "invalid_request_error", "message": format!("Request body is not valid JSON: {e}")}})),
+            ).into_response());
+        }
+    };
+    let request_hash = hex::encode(sha2::Sha256::digest(&body));
+
+    // Always use __global__ store_key — consistent with all other lanes (fast/zk/general).
+    // Per-client session isolation is deferred (multi-tenant TODO).
+    let store_key = "__global__".to_owned();
+
+    let is_streaming = body_json.get("stream").and_then(|v| v.as_bool()) == Some(true);
+
+    // Forward to Anthropic base URL /v1/messages.
+    let anthropic_base = state.config.anthropic_base_url.trim_end_matches('/');
+    let upstream_url = format!("{}/v1/messages", anthropic_base);
+
+    // Forward headers, strip client credentials, inject Anthropic server-side credentials.
+    // Explicitly exclude 'authorization' and 'x-api-key' — the client's ZEMTIK_PROXY_API_KEY
+    // must not reach Anthropic. We inject x-api-key below with the operator's Anthropic key.
+    let mut req_headers = reqwest::header::HeaderMap::new();
+    for (k, v) in headers.iter() {
+        let name = k.as_str();
+        if !super::is_hop_by_hop(name) && name != "authorization" && name != "x-api-key" {
+            if let (Ok(name), Ok(val)) = (
+                reqwest::header::HeaderName::from_bytes(k.as_ref()),
+                reqwest::header::HeaderValue::from_bytes(v.as_bytes()),
+            ) {
+                req_headers.insert(name, val);
+            }
+        }
+    }
+    if let Some(key) = &state.config.anthropic_api_key {
+        if let Ok(v) = reqwest::header::HeaderValue::from_str(key) {
+            req_headers.insert("x-api-key", v);
+        }
+    }
+    req_headers.insert(
+        "anthropic-version",
+        reqwest::header::HeaderValue::from_static("2023-06-01"),
+    );
+    req_headers.insert(
+        "content-type",
+        reqwest::header::HeaderValue::from_static("application/json"),
+    );
+
+    let upstream_resp = state.http_client
+        .post(&upstream_url)
+        .headers(req_headers)
+        .body(body.to_vec())
+        .send()
+        .await
+        .map_err(|e| ProxyError::Internal(anyhow::anyhow!("upstream /v1/messages: {}", e)))?;
+
+    let req_arr: [u8; 32] = hex::decode(&request_hash)
+        .unwrap_or_default()
+        .try_into()
+        .unwrap_or([0u8; 32]);
+
+    if is_streaming {
+        // Phase 2: capture hash but leaf recording for streaming deferred.
+        // SSE responses don't buffer, so leaf recording happens when stream completes
+        // (hash_rx.await). For now, passthrough without leaf recording.
+        let (response, _hash_rx) = super::stream_openai_passthrough(upstream_resp).await;
+        return Ok(response);
+    }
+
+    // Non-streaming: buffer response, hash, record leaf.
+    let status = upstream_resp.status();
+    let resp_headers = upstream_resp.headers().clone();
+    let resp_bytes = upstream_resp.bytes().await
+        .map_err(|e| ProxyError::Internal(anyhow::anyhow!("read upstream /v1/messages body: {}", e)))?;
+    let resp_hash: [u8; 32] = sha2::Sha256::digest(&resp_bytes).into();
+
+    let leaf_idx = session::record_leaf(
+        &state.session_store,
+        &state.session_db,
+        &store_key,
+        &req_arr,
+        &resp_hash,
+        "anthropic",
+        "passthrough",
+    ).await;
+
+    let mut response_builder = axum::response::Response::builder().status(status.as_u16());
+    for (k, v) in resp_headers.iter() {
+        if !super::is_hop_by_hop(k.as_str()) {
+            response_builder = response_builder.header(k.as_str(), v.as_bytes());
+        }
+    }
+    if let Some(idx) = leaf_idx {
+        response_builder = response_builder.header("x-zemtik-leaf-index", idx.to_string());
+    }
+    let response = response_builder
+        .body(axum::body::Body::from(resp_bytes))
+        .map_err(|e| ProxyError::Internal(anyhow::anyhow!("build response: {}", e)))?;
+    Ok(response)
 }
