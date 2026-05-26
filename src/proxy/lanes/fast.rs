@@ -111,9 +111,6 @@ pub(crate) async fn run_fast_lane_engine(
         EngineResult::DbError(e) => {
             return Err(ProxyError::DbError(e));
         }
-        EngineResult::SignError(e) => {
-            return Err(ProxyError::Internal(anyhow::anyhow!("FastLane sign error: {}", e)));
-        }
     };
 
     // Warn when demo client_id=123 returns 0 rows and skip_client_id_filter is false.
@@ -235,7 +232,7 @@ pub(in crate::proxy) async fn handle_fast_lane(
                 data_exfiltrated: 0,
                 intent_confidence: Some(intent_result.confidence),
                 outgoing_prompt_hash: Some(outgoing_hash),
-                signing_version: Some(2),
+                signing_version: Some(3),
                 actual_row_count: None,
                 rewrite_method: intent_result.rewrite_method.as_ref().map(|m| m.to_string()),
                 rewritten_query: intent_result.rewritten_query.clone(),

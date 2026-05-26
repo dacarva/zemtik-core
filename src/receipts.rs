@@ -38,9 +38,10 @@ pub struct Receipt {
     /// SHA-256 of the JSON payload sent to the LLM (Rust-layer commitment).
     /// None for legacy rows (pre-v3) or CLI pipeline rows.
     pub outgoing_prompt_hash: Option<String>,
-    /// FastLane attestation payload version: None or 1 = pre-v0.7.0; 2 = descriptor-bound.
+    /// Attestation payload version. None or 1 = pre-v0.7.0; 2 = BabyJubJub descriptor-bound
+    /// (v0.7–v0.24, deprecated); 3 = Ed25519 (v0.25.0+).
     pub signing_version: Option<u8>,
-    /// Number of real (non-dummy padding) transactions in the ZK proof.
+    /// Number of real (non-padding) transactions included in this receipt.
     /// None for FastLane path or legacy rows (pre-v5).
     pub actual_row_count: Option<usize>,
     /// How the query rewriter resolved this intent. "deterministic" | "llm" | None.

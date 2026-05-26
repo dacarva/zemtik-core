@@ -137,11 +137,11 @@ pub struct FastLaneResult {
 ///
 /// `EmptyResult` has been removed: zero-row results now return `Ok(FastLaneResult)`
 /// with `row_count == 0` so the receipt is cryptographically signed.
+/// `SignError` has been removed: Ed25519 signing (v0.25.0+) is infallible.
 #[derive(Debug)]
 pub enum EngineResult {
     Ok(FastLaneResult),
     DbError(String),
-    SignError(String),
 }
 
 fn default_llm_provider() -> String {
@@ -170,7 +170,6 @@ pub struct EvidencePack {
     pub zemtik_confidence: Option<f32>,
     /// SHA-256 of the JSON payload sent to the LLM (Rust-layer commitment).
     /// None for legacy rows (pre-v3) or CLI pipeline rows.
-    /// NOTE: Circuit-level commitment deferred to Sprint 3 (TODOS.md).
     #[serde(default)]
     pub outgoing_prompt_hash: Option<String>,
     /// Number of real (non-padding) transactions included in the ZK proof.
@@ -395,9 +394,10 @@ pub struct McpAuditRecord {
     /// First 500 chars of JSON-serialized tool result.
     pub preview_output: String,
     /// Ed25519 signature over (tool_name||input_hash||output_hash||ts) as hex (v0.25.0+).
-    /// Legacy rows contain a BabyJubJub signature — check sig_algorithm to distinguish.
+    /// Legacy rows (pre-v0.25.0) contain a BabyJubJub signature in this field; distinguish
+    /// by comparing the `ts` timestamp against the v0.25.0 release date (2026-05-26).
     pub attestation_sig: String,
-    /// Ed25519 public key hex (v0.25.0+); BabyJubJub key hex for legacy rows.
+    /// Ed25519 verifying key hex (v0.25.0+); BabyJubJub key hex for legacy rows (pre-v0.25.0).
     pub public_key_hex: String,
     /// FORK 1 execution time in milliseconds.
     pub duration_ms: u64,

@@ -1198,7 +1198,7 @@ async fn verify_page_shows_general_lane_badge() {
     );
     assert!(
         html.contains("no_table_match") || html.contains("none"),
-        "/verify page must show zk_coverage or reason from evidence_json"
+        "/verify page must show no_table_match reason or none in evidence_json"
     );
 }
 

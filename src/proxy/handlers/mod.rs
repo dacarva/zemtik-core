@@ -32,24 +32,9 @@ pub(super) async fn handle_verify(
     match receipt {
         None => Ok((StatusCode::NOT_FOUND, Html(render_not_found(&id))).into_response()),
         Some(r) => {
-            let readable = read_public_inputs_from_bundle(r.bundle_path.clone()).await;
-            Ok(Html(render_verify_page(&r, readable.as_ref())).into_response())
+            Ok(Html(render_verify_page(&r)).into_response())
         }
     }
-}
-
-async fn read_public_inputs_from_bundle(bundle_path: String) -> Option<serde_json::Value> {
-    tokio::task::spawn_blocking(move || {
-        let file = std::fs::File::open(&bundle_path).ok()?;
-        let mut archive = zip::ZipArchive::new(file).ok()?;
-        let mut entry = archive.by_name("public_inputs_readable.json").ok()?;
-        let mut bytes = Vec::new();
-        std::io::Read::read_to_end(&mut entry, &mut bytes).ok()?;
-        serde_json::from_slice::<serde_json::Value>(&bytes).ok()
-    })
-    .await
-    .ok()
-    .flatten()
 }
 
 /// Serve the /receipts page — browseable HTML list of all receipts.

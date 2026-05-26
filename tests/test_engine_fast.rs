@@ -48,9 +48,9 @@ fn fast_lane_zero_result_has_signed_attestation() {
     }
 }
 
-/// Ed25519 signatures are deterministic for a given key + message.
-/// Regression: BN254 field overflow caused ~25% nondeterministic SignError in BabyJubJub path.
-/// Ed25519 has no field order constraint — this test confirms zero SignErrors across 20 runs.
+/// Ed25519 signatures are infallible — EngineResult::SignError was removed in v0.25.0.
+/// Regression guard: BN254 field overflow caused ~25% nondeterministic failures in the
+/// old BabyJubJub path. Ed25519 has no field order constraint — every run must return Ok.
 #[test]
 fn fast_lane_sign_never_fails() {
     let conn = init_ledger_sqlite().unwrap();
@@ -63,12 +63,8 @@ fn fast_lane_sign_never_fails() {
             "aws_spend", 1704067200, 1711929599,
         );
         assert!(
-            !matches!(result, EngineResult::SignError(_)),
-            "FastLane sign failed with SignError"
-        );
-        assert!(
             matches!(result, EngineResult::Ok(_)),
-            "Expected Ok result from FastLane"
+            "Expected Ok result from FastLane (Ed25519 signing is infallible)"
         );
     }
 }
