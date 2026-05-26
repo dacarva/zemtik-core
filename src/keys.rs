@@ -33,7 +33,7 @@ pub fn derive_manifest_signing_keypair(seed: &[u8; 32]) -> anyhow::Result<(Signi
 /// Load the bank signing key from `keys_dir` and derive the ed25519 session signing keypair.
 /// Returns: (SigningKey, key_id_hex, signing_host, generated_at_rfc3339).
 ///
-/// Used by both proxy/mod.rs (session recording) and receipt_mode.rs (receipt proxy).
+/// Used by proxy/mod.rs (session recording). receipt_mode.rs was removed in v0.24.0.
 /// Extracted to avoid the DRY violation where both previously contained identical logic.
 pub fn load_signing_key_context(keys_dir: &Path) -> anyhow::Result<(ed25519_dalek::SigningKey, String, String, String)> {
     let seed = load_or_generate_key(keys_dir)
@@ -80,8 +80,10 @@ pub fn load_or_generate_key(keys_dir: &Path) -> anyhow::Result<[u8; 32]> {
     match open_opts.open(&key_path)
     {
         Ok(mut f) => {
-            // We won the creation race — write the seed, clean up on failure.
-            match f.write_all(&seed) {
+            // We won the creation race — write the seed, sync to disk, clean up on failure.
+            let result = f.write_all(&seed)
+                .and_then(|()| f.sync_all());
+            match result {
                 Ok(()) => Ok(seed),
                 Err(e) => {
                     let _ = std::fs::remove_file(&key_path);

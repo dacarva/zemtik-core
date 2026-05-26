@@ -13,8 +13,8 @@ A compliance receipt is a record that proves:
 3. No individual portfolio records were transmitted to any third party.
 
 **Two strength levels:**
-- **ZK SlowLane** (`engine_used: "zk_slow_lane"`) — the receipt includes a `proof_hash` pointing to an independently verifiable UltraHonk proof. A cryptographic constraint guarantees the aggregate was computed correctly from signed source rows. Independently verifiable offline with `zemtik verify <bundle.zip>` or `bb verify`.
-- **FastLane** (`engine_used: "fast_lane"`) — the receipt includes an `attestation_hash` (a key-bound BabyJubJub EdDSA signature). There is no circuit constraint; a malicious operator with key access could sign an arbitrary aggregate. Trust model: honest operator + key custody. FastLane receipts cannot be independently verified with `bb verify`.
+- **ZK SlowLane** (`engine_used: "zk_slow_lane"`) — historical; ZK SlowLane removed in v0.25.0. Receipts in DB from v0.24 and earlier may carry this value. The receipt includes a `proof_hash` pointing to an independently verifiable UltraHonk proof. A cryptographic constraint guarantees the aggregate was computed correctly from signed source rows. Independently verifiable offline with `zemtik verify <bundle.zip>` or `bb verify`.
+- **FastLane** (`engine_used: "fast_lane"`) — the receipt includes an `attestation_hash` (a key-bound Ed25519 attestation, RFC 8032). There is no circuit constraint; a malicious operator with key access could sign an arbitrary aggregate. Trust model: honest operator + key custody. FastLane receipts cannot be independently verified with `bb verify`.
 
 The receipt can be presented to auditors as evidence of data handling controls for each LLM query. Auditors should confirm which engine path was used before relying on the cryptographic guarantee.
 
@@ -32,18 +32,18 @@ Certifies that zero individual client records were transmitted to the LLM provid
 
 **Values: `"fast_lane"` or `"zk_slow_lane"`**
 
-- `fast_lane` — aggregate computed in-process using BabyJubJub EdDSA attestation. Response time: < 50ms.
-- `zk_slow_lane` — aggregate computed inside a zero-knowledge circuit (UltraHonk proof via Barretenberg). Response time: ~17–20s on CPU (first query per table may include circuit compile time). The proof is independently verifiable by any third party using `bb verify` and the public verification key.
+- `fast_lane` — aggregate computed in-process using Ed25519 attestation (RFC 8032). Response time: < 50ms.
+- `zk_slow_lane` — (historical — ZK SlowLane removed in v0.25.0; receipts in DB from v0.24 and earlier may carry this value) aggregate computed inside a zero-knowledge circuit (UltraHonk proof via Barretenberg). Response time: ~17–20s on CPU (first query per table may include circuit compile time). The proof is independently verifiable by any third party using `bb verify` and the public verification key.
 
 ### `attestation_hash`
 
 **Present when `engine_used = "fast_lane"`, null for ZK slow lane.**
 
-SHA-256 of the BabyJubJub EdDSA signature components (`sig_r8_x:sig_r8_y:sig_s`). This hash binds the aggregate result to the institution's signing key. If the aggregate value is altered, the `attestation_hash` will not match the signature — the receipt cannot be forged.
+SHA-256 of the Ed25519 signature bytes (64-byte raw signature). This hash binds the aggregate result to the institution's signing key. If the aggregate value is altered, the `attestation_hash` will not match the signature — the receipt cannot be forged.
 
 ### `proof_hash`
 
-**Present when `engine_used = "zk_slow_lane"`, null for FastLane.**
+**Present when `engine_used = "zk_slow_lane"`, null for FastLane. (ZK SlowLane only — historical; always null for v0.25.0+ receipts)**
 
 SHA-256 of the UltraHonk ZK proof bytes. The proof itself is stored in the proof bundle and can be independently verified with `zemtik verify <bundle.zip>` or `bb verify`. The `proof_hash` acts as a tamper-evident pointer to the bundle artifact.
 
@@ -67,15 +67,15 @@ The numeric aggregate result that was sent to the LLM (e.g. total AUM in USD, he
 
 ### `row_count`
 
-Number of rows included in the aggregate query (FastLane). For ZK slow lane, see `actual_row_count`.
+Number of rows included in the aggregate query (FastLane); ZK SlowLane removed in v0.25.0. For historical ZK slow lane receipts, see `actual_row_count`.
 
 ### `actual_row_count`
 
-(ZK slow lane only) The real number of matching transactions included in the proof, excluding padding rows. The ZK circuit pads to 500 rows for a fixed-size proof; this field tells you how many of those were real data.
+(ZK slow lane only — historical) The real number of matching transactions included in the proof, excluding padding rows. The ZK circuit pads to 500 rows for a fixed-size proof; this field tells you how many of those were real data.
 
 ### `key_id`
 
-SHA-256 of the institution's BabyJubJub public key (`pub_key_x:pub_key_y`). Use this to verify which signing key produced this receipt. The key is stored at `~/.zemtik/keys/bank_sk` and never leaves the host.
+SHA-256 of the institution's Ed25519 verifying key bytes (32 bytes). Use this to verify which signing key produced this receipt. The key is stored at `~/.zemtik/keys/bank_sk` and never leaves the host.
 
 ### `schema_config_hash`
 
@@ -91,7 +91,7 @@ Present only when the hybrid query rewriter resolved the request (v0.10.0+, requ
 - `"llm"` — the deterministic pass could not resolve the request; the rewriter called `gpt-5.4-nano` (or the model in `ZEMTIK_QUERY_REWRITER_MODEL`) with the conversation history to produce a self-contained query, which was then re-run through intent extraction.
 - absent — intent extraction succeeded directly from the current message; no rewriting occurred.
 
-**ZK guarantee:** The rewrite method does not affect the ZK proof. The ZK proof (or BabyJubJub attestation for FastLane) covers the aggregated database result — not the query text. A rewritten query that resolves to the same table and time range produces an identical, independently verifiable proof. The `data_exfiltrated: 0` guarantee holds regardless of `rewrite_method`.
+**Attestation guarantee:** The rewrite method does not affect the attestation. The Ed25519 attestation (or historical ZK proof for pre-v0.25.0 receipts) covers the aggregated database result — not the query text. A rewritten query that resolves to the same table and time range produces an identical result. The `data_exfiltrated: 0` guarantee holds regardless of `rewrite_method`.
 
 **Data residency when `rewrite_method: "llm"`:** The conversation history in the request body was sent to the OpenAI endpoint configured by `ZEMTIK_OPENAI_BASE_URL`, using `OPENAI_API_KEY`. This is the same endpoint used for the main LLM request. The rewritten query text is stored in `rewritten_query TEXT` in `receipts.db` alongside the `rewrite_method TEXT` column (both added in the v6 receipts DB migration).
 
@@ -107,9 +107,9 @@ Present only when the hybrid query rewriter resolved the request (v0.10.0+, requ
 **(v3+)** Plain-language description of what computation ran, what data stayed local, and (for ZK SlowLane) how to verify the result independently. Written for compliance officers and auditors who do not have a background in cryptography.
 
 Examples:
-- FastLane: *"Aggregated 47 rows from 'aws_spend' into a single SUM attested by Zemtik (BabyJubJub EdDSA). No individual records left the institution's infrastructure."*
-- ZK SlowLane (SUM/COUNT): *"Computed COUNT over 47 rows from 'employee_records' inside a zero-knowledge circuit (UltraHonk proof). Raw records never left the institution's infrastructure. Proof is independently verifiable offline via `zemtik verify <bundle.zip>`."*
-- ZK SlowLane (AVG): *"Computed AVG over 50 rows from 'deals' using two sequential zero-knowledge circuits (SUM + COUNT, each UltraHonk proof), then attested the division result with BabyJubJub EdDSA. Raw records never left the institution's infrastructure. SUM proof is independently verifiable offline via `zemtik verify <bundle.zip>`."*
+- FastLane (v0.25.0+): *"Aggregated 47 rows from 'aws_spend' into a single SUM attested by Zemtik (Ed25519, RFC 8032). No individual records left the institution's infrastructure."*
+- ZK SlowLane (SUM/COUNT — historical, pre-v0.25.0): *"Computed COUNT over 47 rows from 'employee_records' inside a zero-knowledge circuit (UltraHonk proof). Raw records never left the institution's infrastructure. Proof is independently verifiable offline via `zemtik verify <bundle.zip>`."*
+- ZK SlowLane (AVG — historical, pre-v0.25.0): *"Computed AVG over 50 rows from 'deals' using two sequential zero-knowledge circuits (SUM + COUNT, each UltraHonk proof), then attested the division result with BabyJubJub EdDSA. Raw records never left the institution's infrastructure. SUM proof is independently verifiable offline via `zemtik verify <bundle.zip>`."*
 
 This field is designed to be copy-pasted into an audit leave-behind or compliance report without modification.
 
@@ -122,13 +122,13 @@ This field is designed to be copy-pasted into an audit leave-behind or complianc
 | `intent_classification` | The user's natural-language prompt was classified against the schema to identify which table and aggregation function to run. |
 | `schema_sensitivity_check` | The identified table's sensitivity level was looked up from `schema_config.json` to determine the routing path (FastLane or ZK SlowLane). |
 | `aggregate_only_enforcement` | (FastLane only) The query was confirmed to produce a single aggregate scalar. No individual records are accessible in this path. |
-| `babyjubjub_attestation` | The aggregate result was signed with the institution's BabyJubJub EdDSA private key. The signature binds the result to the institution's key and cannot be forged. |
-| `babyjubjub_signing` | (ZK SlowLane) Each batch of raw transactions was signed with BabyJubJub before entering the ZK circuit, creating per-batch commitments. |
-| `poseidon_commitment` | (ZK SlowLane) A Poseidon hash commitment was computed over each signed batch inside the circuit. Poseidon is a ZK-native hash function chosen for circuit efficiency. |
-| `ultrahonk_proof` | (ZK SlowLane) The UltraHonk zero-knowledge proof was generated. This proof cryptographically certifies the aggregate is correct without revealing any underlying rows. |
-| `bb_verify_local` | (ZK SlowLane) The proof was verified locally on the institution's host using `bb verify` before the result was forwarded to the LLM. The result was only sent after local verification passed. |
+| `ed25519_attestation` | The aggregate result was signed with the institution's Ed25519 private key (RFC 8032). The signature binds the result to the institution's key and cannot be forged. |
+| `babyjubjub_signing` | (ZK SlowLane — historical; ZK SlowLane removed v0.25.0) Each batch of raw transactions was signed with BabyJubJub before entering the ZK circuit, creating per-batch commitments. |
+| `poseidon_commitment` | (ZK SlowLane — historical; ZK SlowLane removed v0.25.0) A Poseidon hash commitment was computed over each signed batch inside the circuit. Poseidon is a ZK-native hash function chosen for circuit efficiency. |
+| `ultrahonk_proof` | (ZK SlowLane — historical; ZK SlowLane removed v0.25.0) The UltraHonk zero-knowledge proof was generated. This proof cryptographically certifies the aggregate is correct without revealing any underlying rows. |
+| `bb_verify_local` | (ZK SlowLane — historical; ZK SlowLane removed v0.25.0) The proof was verified locally on the institution's host using `bb verify` before the result was forwarded to the LLM. The result was only sent after local verification passed. |
 
-For FastLane queries, four checks are always present. For ZK SlowLane SUM/COUNT queries, six checks are present. For AVG composite queries, eleven checks are present: two complete ZK circuits (SUM: sign→commit→prove→verify, COUNT: sign→commit→prove→verify) plus the division attestation step.
+For FastLane queries (v0.25.0+), four checks are always present. For historical ZK SlowLane SUM/COUNT queries (pre-v0.25.0), six checks were present. For historical AVG composite queries, eleven checks were present: two complete ZK circuits (SUM: sign→commit→prove→verify, COUNT: sign→commit→prove→verify) plus the division attestation step.
 
 ### `zemtik_confidence`
 
@@ -167,7 +167,9 @@ Example receipt from a FastLane SUM query:
 
 ## Verifying a ZK Receipt
 
-For `engine_used: "zk_slow_lane"`, the proof can be independently verified:
+> **Deprecation notice:** ZK SlowLane removed in v0.25.0. `cargo run -- verify` exits with a deprecation message. The section below applies to pre-v0.25.0 proof bundles only.
+
+For historical receipts with `engine_used: "zk_slow_lane"`, the proof can be independently verified:
 
 ```bash
 zemtik verify path/to/bundle.zip

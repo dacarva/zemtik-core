@@ -71,17 +71,17 @@ cargo test
 ./install.sh
 ```
 
-External tools required on PATH: `nargo` (Noir 1.0.0-beta.19), `bb` (Barretenberg v4.0.0-nightly).
+External tools required on PATH: none for v0.25.0+ (`nargo` and `bb` removed in v0.25.0).
 
 ## Architecture
 
-Zemtik Core is a **Rust + Noir ZK middleware** that enforces zero-knowledge proofs on enterprise data before allowing LLM queries. It runs in three modes:
+Zemtik Core is a **Rust middleware** that enforces Ed25519-attested aggregate-only data access before allowing LLM queries (ZK SlowLane removed in v0.25.0). It runs in three modes:
 
 | Mode | Entry point | What it does |
 |------|-------------|--------------|
 | CLI pipeline | `cargo run` | One-shot: seed 500 txs → sign → prove → verify → call OpenAI |
-| Proxy | `cargo run -- proxy` | Axum HTTP server on `:4000`; intercepts `POST /v1/chat/completions`, extracts intent → routes to FastLane or ZK SlowLane → forwards sanitized request |
-| Tunnel | `ZEMTIK_MODE=tunnel cargo run -- proxy` | Transparent passthrough proxy; forwards every request to OpenAI unmodified (FORK 1) while running ZK verification in the background (FORK 2) and logging a comparison audit record. No customer impact. |
+| Proxy | `cargo run -- proxy` | Axum HTTP server on `:4000`; intercepts `POST /v1/chat/completions`, extracts intent → routes to FastLane (ZK SlowLane removed v0.25.0) → forwards sanitized request |
+| Tunnel | `ZEMTIK_MODE=tunnel cargo run -- proxy` | Transparent passthrough proxy; forwards every request to OpenAI unmodified (FORK 1) while running FastLane verification in the background (FORK 2) and logging a comparison audit record. No customer impact. |
 | Verify | `cargo run -- verify <bundle.zip>` | Offline bundle verification via `bb verify` |
 | List | `cargo run -- list` | List recent receipts from `~/.zemtik/receipts.db` |
 | List-tunnel | `cargo run -- list-tunnel` | List recent tunnel audit records from `~/.zemtik/tunnel_audit.db` |
@@ -96,12 +96,12 @@ POST /v1/chat/completions (user prompt)
   → Intent extraction (intent.rs — IntentBackend trait dispatch, no LLM)
       ├── EmbeddingBackend (default): fastembed BGE-small-en ONNX, cosine similarity
       │     → DeterministicTimeParser (time_parser.rs) for time range extraction
-      │     → confidence < threshold or low margin → Err(NoTableIdentified) → ZK SlowLane
-      │     → unrecognized time token → Err(TimeRangeAmbiguous) → ZK SlowLane
+      │     → confidence < threshold or low margin → Err(NoTableIdentified) → 400 (or GeneralLane if ZEMTIK_GENERAL_PASSTHROUGH=1)
+      │     → unrecognized time token → Err(TimeRangeAmbiguous) → 400
       └── RegexBackend (fallback if model unavailable): keyword/.contains() matching
   → Routing decision (router.rs — schema_config.json sensitivity)
-      ├── FastLane (low sensitivity): DB aggregate (SUM or COUNT) → BabyJubJub attestation → EvidencePack
-      └── ZK SlowLane (critical sensitivity):
+      ├── FastLane (all sensitivity levels in v0.25.0+): DB aggregate (SUM or COUNT) → Ed25519 attestation → EvidencePack
+      └── ZK SlowLane (removed in v0.25.0 — historical):
             Raw Transactions (private witnesses, never leave the host)
               → BabyJubJub EdDSA signing (per batch of 50)
               → Noir mini-circuit: Poseidon commitment verification + SUM or COUNT aggregation
@@ -122,36 +122,36 @@ POST /v1/chat/completions (user prompt)
 | `intent.rs` | `IntentBackend` trait + `RegexBackend` (fallback); dispatches to embedding or regex backend |
 | `intent_embed.rs` | `EmbeddingBackend` (fastembed + BGE-small-en ONNX, CPU-only); schema index builder; cosine similarity |
 | `time_parser.rs` | `DeterministicTimeParser` — Q/H/FY/MMM/relative/YTD patterns; unrecognized → `TimeRangeAmbiguous` |
-| `router.rs` | Routing decision: `schema_config.json` sensitivity → `FastLane` or `ZkSlowLane` |
-| `engine_fast.rs` | FastLane: generic `aggregate_table()` (SUM or COUNT) → BabyJubJub attestation `attest_fast_lane()` (no ZK, fully concurrent); `signing_version: 2` |
+| `router.rs` | Routing decision: `schema_config.json` sensitivity → `FastLane` (ZK SlowLane removed v0.25.0) |
+| `engine_fast.rs` | FastLane: generic `aggregate_table()` (SUM or COUNT) → Ed25519 attestation `attest_fast_lane()` (no ZK, fully concurrent); `signing_version: 3` |
 | `evidence.rs` | Builds `EvidencePack` for both engine paths (attestation_hash or proof_hash) |
 | `db.rs` | DB abstraction (SQLite + Supabase); transaction seeding; EdDSA signing; `aggregate_table()` / `query_aggregate_table()` (generic SUM/COUNT; `sum_by_category` deprecated since v0.7.0) |
-| `prover.rs` | Subprocess management for `nargo compile`, `nargo execute`, `bb generate` |
-| `verify.rs` | Proof bundle extraction + `bb verify` invocation |
+| `prover.rs` | Subprocess management for `nargo compile`, `nargo execute`, `bb generate` (historical — ZK removed v0.25.0) |
+| `verify.rs` | Proof bundle extraction + `bb verify` invocation (historical — ZK removed v0.25.0; `cargo run -- verify` exits with deprecation message) |
 | `bundle.rs` | ZIP bundle creation for portable proofs |
 | `openai.rs` | OpenAI Chat Completions API client |
 | `config.rs` | Layered config + `SchemaConfig` / `TableConfig` loading from `schema_config.json`; `AggFn` enum (SUM/COUNT/AVG); identifier validation; `use_supabase_fast_lane()` |
 | `startup.rs` | Startup validation: Postgres column+row checks per table, ZK tools detection, formatted validation block, `ZEMTIK_VALIDATE_ONLY` exit path, startup events JSONL log |
 | `receipts.rs` | SQLite receipts ledger (CRUD + v9 migration: adds `evidence_json TEXT`; v8: `manifest_key_id`; v7: idx; v6: rewrite fields; v5: `actual_row_count`; v4: `signing_version`; v3: `outgoing_prompt_hash`; v2: `engine_used`, `proof_hash`, `data_exfiltrated`, `intent_confidence`); `count_receipts()` and `update_evidence_json()` added in v0.13.4 |
-| `keys.rs` | BabyJubJub key generation + persistence (`~/.zemtik/keys/bank_sk`, mode 0600) |
+| `keys.rs` | Ed25519 key generation + persistence (`~/.zemtik/keys/bank_sk`, mode 0600) |
 | `types.rs` | Shared types: `Transaction`, `AuditRecord`, `IntentResult`, `Route`, `EngineResult`, … |
 | `audit.rs` | JSON audit record writer → `audit/` directory |
 | `proxy/session.rs` | Unified Merkle session receipts (v0.24.0+): `Session`, `SessionStore` (`Arc<TokioMutex<HashMap<String, Arc<TokioMutex<Session>>>>>>`), `record_leaf` (appends RFC6962 leaf to active session + writes to SQLite), `close_and_sign` (finalises Merkle root, signs with Ed25519, persists `session_receipts` row). `SessionReceiptRow` and `SessionLeafRow` types for CLI reads. Sig payload: `merkle_root \|\| session_id \|\| leaf_count \|\| "anthropic:" \|\| anthropic_count \|\| "openai:" \|\| openai_count`. DB: v11 migration in `receipts.rs` adds `session_receipts` + `session_leaves` tables. WAL mode enabled on session_db. Provider attribution: `"anthropic" \| "gemini" \| _ => "openai"` 3-way match in all lanes. |
-| `mcp_proxy.rs` | MCP attestation proxy: `run_mcp_stdio`, `run_mcp_serve`, `run_dry_run`; wraps every MCP tool call with ZK-backed attestation; persists `McpAuditRecord` to `mcp_audit.db`; `list_mcp_audit_records`; SSRF guard applied in `handle_fetch` (called from all three entry points — stdio, HTTP serve, dry-run): (1) `pub fn ssrf_block_reason(url)` (sync — scheme, literal IP, hostname patterns; malformed URLs blocked); (2) `pub async fn ssrf_dns_guard(url)` (async — resolves hostname via `tokio::net::lookup_host`, rejects if any returned IP is private; returns vetted `(host, Vec<SocketAddr>)` used to pin addresses via `resolve_to_addrs` in the per-request client — prevents TOCTOU rebinding where reqwest would otherwise do a second DNS lookup at connect time); (3) `pub fn is_private_or_loopback(addr)` — RFC 1918, loopback, 0.0.0.0/8, 169.254/16 IMDS, 100.64/10 CGNAT, broadcast, IPv6 ULA/link-local/unspecified, IPv4-mapped IPv6; (4) `redirect::Policy::none()` on the per-request client — redirects to private IPs are not followed |
+| `mcp_proxy.rs` | MCP attestation proxy: `run_mcp_stdio`, `run_mcp_serve`, `run_dry_run`; wraps every MCP tool call with Ed25519-backed attestation; persists `McpAuditRecord` to `mcp_audit.db`; `list_mcp_audit_records`; SSRF guard applied in `handle_fetch` (called from all three entry points — stdio, HTTP serve, dry-run): (1) `pub fn ssrf_block_reason(url)` (sync — scheme, literal IP, hostname patterns; malformed URLs blocked); (2) `pub async fn ssrf_dns_guard(url)` (async — resolves hostname via `tokio::net::lookup_host`, rejects if any returned IP is private; returns vetted `(host, Vec<SocketAddr>)` used to pin addresses via `resolve_to_addrs` in the per-request client — prevents TOCTOU rebinding where reqwest would otherwise do a second DNS lookup at connect time); (3) `pub fn is_private_or_loopback(addr)` — RFC 1918, loopback, 0.0.0.0/8, 169.254/16 IMDS, 100.64/10 CGNAT, broadcast, IPv6 ULA/link-local/unspecified, IPv4-mapped IPv6; (4) `redirect::Policy::none()` on the per-request client — redirects to private IPs are not followed |
 | `mcp_auth.rs` | MCP authentication: bearer key validation for `/mcp/audit` and `/mcp/summary`; startup error if `ZEMTIK_MCP_API_KEY` unset in `mcp-serve` mode |
 | `mcp_tools.rs` | MCP built-in tool definitions (`zemtik_fetch`, `zemtik_read_file`); dynamic tool registration from `mcp_tools.json` (`ZEMTIK_MCP_TOOLS_PATH`); path and domain allowlist enforcement |
 | `anonymizer.rs` | PII tokenization pipeline (`anonymize_conversation()`); `VaultStore` (in-memory `HashMap<session_id, (Vault, Instant)>` with TTL eviction); gRPC path (sidecar) + regex fallback; `AuditMeta` for `zemtik_meta.anonymizer` block; `count_dropped_tokens()`; `SYSTEM_PROMPT_INJECT` constant |
 | `entity_hashes.rs` | SHA-256-derived 4-hex type hash table (`ENTITY_HASHES` const — 23 entries); `type_hash()` → 4-char hex code for `[[Z:xxxx:n]]` token format; must stay in sync with `sidecar/entity_hashes.py` and `sidecar/zemtik_entity_hashes.py` |
 
-### ZK Circuit (`circuit/`)
+### ZK Circuit (`circuit/`) — removed in v0.25.0
 
-Mini-circuit layout introduced in v0.8.0. Three subdirectories:
+Mini-circuit layout introduced in v0.8.0 and removed in v0.25.0. Historical reference only. Three subdirectories:
 
 - `circuit/sum/` — SUM circuit (used by SUM and AVG queries)
 - `circuit/count/` — COUNT circuit (used by COUNT and AVG queries)
 - `circuit/lib/` — Shared Noir library (Poseidon helpers, EdDSA wrappers)
 
-Each mini-circuit verifies Poseidon commitments per signed batch and computes its respective aggregate. The vendored EdDSA library lives in `vendor/eddsa/`. AVG runs both circuits sequentially and combines results with a BabyJubJub attestation.
+Each mini-circuit verified Poseidon commitments per signed batch and computed its respective aggregate. The vendored EdDSA library lives in `vendor/eddsa/`. AVG ran both circuits sequentially and combined results with a BabyJubJub attestation.
 
 ### Configuration
 
@@ -181,8 +181,8 @@ Two GitHub Actions workflows:
 - CLI pipeline query is hardcoded (500 txs, client 123, `aws_spend`, Q1 2024). Proxy mode supports natural-language queries via `schema_config.json`-defined tables.
 - `schema_config.json` required in proxy mode — copy `schema_config.example.json` to `~/.zemtik/schema_config.json`. Tables must include `description` and `example_prompts` fields for the embedding backend.
 - FastLane supports both `DB_BACKEND=sqlite` (in-memory seeded ledger) and `DB_BACKEND=supabase` (PostgREST). The Supabase path uses the generic `query_aggregate_table()` introduced in v0.7.0. `DB_BACKEND=supabase` must be set explicitly — Supabase credentials alone do not activate the Supabase path (ISSUE-001 fix).
-- The ZK slow lane supports any table key via Poseidon BN254 hashing (Sprint 2). No code change needed — just add the table to `schema_config.json` with `"sensitivity": "critical"`.
-- `bb verify` has a configurable timeout (`ZEMTIK_VERIFY_TIMEOUT_SECS`, default 120s); returns HTTP 504 on expiry. On timeout, the `bb` child process is killed and reaped (fixed in v0.6.0).
+- ZK slow lane removed in v0.25.0. Tables with `"sensitivity": "critical"` now route to FastLane with Ed25519 attestation.
+- `bb verify` removed in v0.25.0. `cargo run -- verify` exits with deprecation message. `ZEMTIK_VERIFY_TIMEOUT_SECS` has no effect.
 - `--no-verify` hook bypass and force-push to main are never acceptable.
 - Public inputs sidecar is not cryptographically committed (known limitation, tracked).
 - EmbeddingBackend downloads BGE-small-en model (~130MB) on first proxy start to `~/.zemtik/models/`. Set `ZEMTIK_INTENT_BACKEND=regex` to skip. First start can take 30–120s.

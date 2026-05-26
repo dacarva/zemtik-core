@@ -4,21 +4,18 @@
 
 These 6 items were NOT DONE in the v0.25.0 plan and deferred to a follow-up PR.
 
-### P1 — install.sh: remove stale ZK tool references
-- **What:** `install.sh` still contains `mkdir -p $CIRCUIT_DIR`, nargo/bb copy blocks, and "ZK" echo strings that reference removed tooling.
-- **Why:** Confuses source-build users who follow the script and wonder why nargo/bb steps exist. Misleads CI pipelines that source install.sh.
-- **Fix:** Remove `INSTALL_ZK_TOOLS` conditional blocks, `nargo`/`bb` copy/check logic, `circuit/` mkdir, and related echo strings from `install.sh`.
+### P1 — vendor/eddsa: delete stale vendored library (found by /ship adversarial review, 2026-05-26)
+- **What:** `vendor/eddsa/` is a vendored Noir/WASM EdDSA library (Apache-2.0) still tracked by git. The ZK SlowLane that used it was removed in v0.25.0. No source file references it. Its presence may confuse downstream recipients about the repo's license scope under BUSL-1.1.
+- **Why:** Dead code in vendor/; misleads license auditors; `NOTICE` doesn't list it. Should be deleted and NOTICE updated.
+- **Fix:** `git rm -r vendor/eddsa/` and verify no source file references it. Update `NOTICE` to remove or note the deletion.
 - **Effort:** XS (CC: ~5min)
 - **Priority:** P1 — ships in v0.25.1
 
+### ~~P1 — install.sh: remove stale ZK tool references~~ DONE in fix/pr55-conflicts (2026-05-26, /qa verified)
+
 ### ~~P1 — Dockerfile: remove stale ZK tool references~~ DONE in feat/license-update (2026-05-26)
 
-### P1 — NOTICE: add explicit MIT→BUSL version boundary statement
-- **What:** `NOTICE` file exists and references BUSL-1.1 but does not explicitly state: "The MIT License applies to versions 0.1 through 0.24.0 only. Starting with version 0.25.0, zemtik-core is licensed under the Business Source License 1.1."
-- **Why:** Without this statement, the NOTICE is ambiguous about which version the license transition applies to. Legal clarity requires it.
-- **Fix:** Add one paragraph to `NOTICE` with the explicit version boundary.
-- **Effort:** XS (CC: ~2min)
-- **Priority:** P1 — legal clarity
+### ~~P1 — NOTICE: add explicit MIT→BUSL version boundary statement~~ DONE in fix/pr55-conflicts (2026-05-26, /qa verified)
 
 ### P2 — docs/LICENSING.md: 7-question FAQ
 - **What:** Create `docs/LICENSING.md` with a 7-question FAQ covering: what BUSL-1.1 means, what the Change Date is, what the Additional Use Grant permits, how the zemtik.com/pricing definition works, what happens to MIT-licensed versions, and how contributors are affected.

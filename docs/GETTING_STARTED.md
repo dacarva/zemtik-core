@@ -19,7 +19,7 @@ flowchart LR
 
 ## Option A — Docker Quick Start (recommended)
 
-No Rust toolchain, no nargo, no bb required. Runs in under 2 minutes.
+No Rust toolchain required. Runs in under 2 minutes.
 
 ```bash
 # 1. Set your OpenAI API key
@@ -245,9 +245,11 @@ Verify:
 rustc --version   # rustc 1.70.0 or later
 ```
 
-### 2. Nargo (Noir toolchain)
+### 2. Nargo (Noir toolchain) — historical only
 
-Zemtik's ZK circuit is written in Noir. The `nargo` CLI compiles and executes it.
+> **Removed in v0.25.0.** The ZK circuit pipeline (nargo, bb, Barretenberg) has been removed. No ZK tools are required. All examples below are historical and apply to v0.24 and earlier.
+
+Zemtik's ZK circuit was written in Noir. The `nargo` CLI compiled and executed it.
 
 ```bash
 curl -L https://raw.githubusercontent.com/noir-lang/noirup/main/install | bash
@@ -260,9 +262,9 @@ Verify:
 nargo --version   # nargo version = 1.0.0-beta.19
 ```
 
-### 3. Barretenberg (`bb`)
+### 3. Barretenberg (`bb`) — historical only
 
-`bb` generates and verifies UltraHonk proofs. Install via `bbup`, which `noirup` installs alongside `nargo`:
+`bb` generated and verified UltraHonk proofs. Install via `bbup`, which `noirup` installs alongside `nargo`:
 
 ```bash
 bbup
@@ -320,7 +322,7 @@ You will see output in these phases:
 
 ```
 [DB]   Initializing in-memory SQLite ledger... OK (500 transactions for client 123)
-[KMS]  Signing 10 batches of 50 transactions with BabyJubJub EdDSA... OK
+[KMS]  Signing 10 batches of 50 transactions with Ed25519... OK
 [NOIR] Writing Prover.toml (10 batches)... OK
 [NOIR] Circuit already compiled, skipping nargo compile
 [NOIR] Executing circuit (10 batches x EdDSA + aggregation)...
@@ -348,7 +350,7 @@ Followed by the final result:
 
 - 500 transaction rows were processed entirely inside your machine
 - A Poseidon commitment tree was built over each batch of 50 rows
-- The bank's BabyJubJub key signed each commitment
+- The bank's Ed25519 key signed each commitment
 - A Noir ZK circuit verified every signature and summed the matching rows
 - Barretenberg generated an UltraHonk proof (728k gates) and verified it locally
 - Only three fields were sent to OpenAI: `category`, `total_spend_usd`, `data_provenance`
@@ -489,7 +491,7 @@ When `ZEMTIK_ANONYMIZER_FALLBACK_REGEX=true` and the sidecar is unreachable, the
 
 ## Step 5 — Send your first proxy request
 
-> **What you're about to see — FastLane.** The example `schema_config.example.json` sets `aws_spend` to `"sensitivity": "low"`, so this query routes through **FastLane** — the sub-50ms path that runs a direct database aggregate and attests the result with BabyJubJub EdDSA. No ZK proof is generated. The response `evidence` object will show `"engine": "FastLane"` and an `attestation_hash` (a cryptographic receipt binding the aggregate to your signing key and the exact query parameters). To see the ZK SlowLane in action, proceed to Step 6.
+> **What you're about to see — FastLane.** The example `schema_config.example.json` sets `aws_spend` to `"sensitivity": "low"`, so this query routes through **FastLane** — the sub-50ms path that runs a direct database aggregate and attests the result with Ed25519. No ZK proof is generated. The response `evidence` object will show `"engine": "FastLane"` and an `attestation_hash` (a cryptographic receipt binding the aggregate to your signing key and the exact query parameters).
 
 In a separate terminal:
 
@@ -517,13 +519,13 @@ The response is a standard OpenAI Chat Completions JSON with one addition: a top
     "zemtik_confidence": 0.91,
     "receipt_id": "rec_...",
     "evidence_version": 3,
-    "human_summary": "Aggregated 47 rows from 'aws_spend' into a single SUM attested by Zemtik (BabyJubJub EdDSA). No individual records left the institution's infrastructure.",
-    "checks_performed": ["intent_classification", "schema_sensitivity_check", "aggregate_only_enforcement", "babyjubjub_attestation"]
+    "human_summary": "Aggregated 47 rows from 'aws_spend' into a single SUM attested by Zemtik (Ed25519). No individual records left the institution's infrastructure.",
+    "checks_performed": ["intent_classification", "schema_sensitivity_check", "aggregate_only_enforcement", "ed25519_attestation"]
   }
 }
 ```
 
-**`attestation_hash` explained:** SHA-256 of the BabyJubJub EdDSA signature produced by `attest_fast_lane()` over the aggregate result plus the resolved query and metric configuration: category name, time range, aggregate, row count, timestamp, resolved table and column settings, `agg_fn`, `metric_label`, and the effective client scope. It cryptographically binds this specific aggregate result to your institution's signing key. The hash is returned in the response `evidence` object and included in the `EvidencePack`; the FastLane receipt path in `src/proxy.rs` writes `proof_hash: None`, so FastLane does not persist `attestation_hash` in `receipts.db`.
+**`attestation_hash` explained:** SHA-256 of the Ed25519 signature bytes (64 bytes, hex-encoded as 128 chars) produced by `attest_fast_lane()` over the aggregate result plus the resolved query and metric configuration: category name, time range, aggregate, row count, timestamp, resolved table and column settings, `agg_fn`, `metric_label`, and the effective client scope. It cryptographically binds this specific aggregate result to your institution's signing key. The hash is returned in the response `evidence` object and included in the `EvidencePack`; the FastLane receipt path in `src/proxy.rs` writes `proof_hash: None`, so FastLane does not persist `attestation_hash` in `receipts.db`.
 
 > **FastLane does not generate a ZK proof.** The `attestation_hash` confirms that *someone with your signing key* produced this aggregate, but there is no circuit constraint proving the aggregate was computed from real database rows. See [Architecture](ARCHITECTURE.md#4-fastlane-engine_fastrs) for the full trust model.
 
@@ -587,7 +589,7 @@ If the deterministic pass cannot determine the table or time, the rewriter falls
 
 ## Step 6 — Try a critical table
 
-Query payroll (sensitivity = `critical`) to see the ZK slow lane in action. The demo circuit processes exactly 500 rows — queries matching more than 500 rows will return an error. See [Known Limitations](../README.md#known-limitations-poc).
+`sensitivity="critical"` tables route to FastLane (ZK SlowLane removed in v0.25.0). The response is identical in shape to a `low`-sensitivity query — Ed25519-attested with `attestation_hash`.
 
 ```bash
 curl http://localhost:4000/v1/chat/completions \
@@ -599,23 +601,26 @@ curl http://localhost:4000/v1/chat/completions \
   }'
 ```
 
-This time the proxy runs the full ZK pipeline. The response includes:
+Response `evidence` field:
 
 ```json
 "evidence": {
-  "engine": "ZkSlowLane",
-  "proof_hash": "7b2c...",
-  "data_exfiltrated": 0
+  "evidence_version": 3,
+  "engine": "FastLane",
+  "attestation_hash": "a3f8...",
+  "signing_version": 3,
+  "data_exfiltrated": 0,
+  "checks_performed": ["intent_classification", "schema_sensitivity_check", "aggregate_only_enforcement", "ed25519_attestation"]
 }
 ```
 
-The server terminal shows the ZK pipeline stages. Expect ~17–20s for proof generation.
+> **Historical (v0.24 and earlier):** Critical tables routed to the ZK SlowLane and returned `"engine": "ZkSlowLane"` with a `proof_hash` and UltraHonk proof bundle. Expect ~17–20s for proof generation. The ZK pipeline was removed in v0.25.0.
 
 ---
 
-## Step 6.5 — Try COUNT and AVG on critical tables
+## Step 6.5 — Try COUNT on critical tables
 
-The ZK SlowLane now supports COUNT and AVG aggregations, not just SUM. Add these entries to your `~/.zemtik/schema_config.json` under `"tables"`:
+FastLane supports SUM and COUNT aggregations. AVG was removed in v0.25.0 (causes startup Exit 1). Add these entries to your `~/.zemtik/schema_config.json` under `"tables"`:
 
 > **Note on `timestamp_column`:** The engine compares timestamps as UNIX epoch seconds (`u64`). Ensure the column in your database stores epoch seconds, not human-readable date strings. If your table uses a date column, add a computed column or view that converts it (e.g. `EXTRACT(EPOCH FROM hire_date)::bigint`).
 
@@ -635,21 +640,6 @@ The ZK SlowLane now supports COUNT and AVG aggregations, not just SUM. Add these
     "What is the headcount for this quarter?"
   ]
 },
-"avg_deal_size": {
-  "sensitivity": "critical",
-  "description": "ZK-verified average M&A deal size.",
-  "physical_table": "transactions",
-  "value_column": "amount",
-  "timestamp_column": "timestamp",
-  "category_column": "category_name",
-  "agg_fn": "AVG",
-  "metric_label": "avg_deal_value_usd",
-  "skip_client_id_filter": false,
-  "example_prompts": [
-    "What was the average deal size last quarter?",
-    "Show me average transaction value for Q1 2024"
-  ]
-}
 ```
 
 Restart the proxy (`Ctrl+C`, then `cargo run -- proxy`), then query:
@@ -671,44 +661,17 @@ Response `evidence` field:
 ```json
 "evidence": {
   "evidence_version": 3,
-  "engine": "ZkSlowLane",
-  "proof_hash": "9a1b...",
+  "engine": "FastLane",
+  "attestation_hash": "9a1b...",
+  "signing_version": 3,
   "actual_row_count": 47,
   "data_exfiltrated": 0,
-  "human_summary": "Computed COUNT over 47 rows from 'headcount_low' inside a zero-knowledge circuit (UltraHonk proof). Raw records never left the institution's infrastructure. Proof is independently verifiable offline via `zemtik verify <bundle.zip>`.",
-  "checks_performed": ["intent_classification", "schema_sensitivity_check", "babyjubjub_signing", "poseidon_commitment", "ultrahonk_proof", "bb_verify_local"]
+  "human_summary": "Computed COUNT over 47 rows from 'headcount_low' attested with Ed25519. Raw records never left the institution's infrastructure.",
+  "checks_performed": ["intent_classification", "schema_sensitivity_check", "aggregate_only_enforcement", "ed25519_attestation"]
 }
 ```
 
-**AVG on a critical table** (runs two ZK proofs sequentially, ~40-120s):
-
-```bash
-curl http://localhost:4000/v1/chat/completions \
-  -H "Authorization: Bearer $OPENAI_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "gpt-5.4-nano",
-    "messages": [{"role": "user", "content": "What was the average deal size in Q1 2024?"}]
-  }'
-```
-
-Response `evidence` field:
-
-```json
-"evidence": {
-  "evidence_version": 3,
-  "engine": "ZkSlowLane",
-  "proof_hash": "7b2c...",
-  "actual_row_count": 50,
-  "data_exfiltrated": 0,
-  "human_summary": "Computed AVG over 50 rows from 'deals' using two sequential zero-knowledge circuits (SUM + COUNT, each UltraHonk proof), then attested the division result with BabyJubJub EdDSA. Raw records never left the institution's infrastructure. Both proofs are independently verifiable offline via `zemtik verify <bundle.zip>`.",
-  "checks_performed": ["intent_classification", "schema_sensitivity_check", "babyjubjub_signing", "poseidon_commitment", "ultrahonk_proof", "bb_verify_local", "ultrahonk_proof", "bb_verify_local", "babyjubjub_attestation"]
-}
-```
-
-**Understanding the AVG evidence model:** AVG runs two independent ZK proofs — one for the SUM of all matching rows, one for the COUNT. Both proofs are verifiable with `zemtik verify <bundle.zip>`. The final division (`avg = sum / count`) is attested with a BabyJubJub EdDSA signature over the result. This is the same trust model as FastLane for the division step, with full UltraHonk guarantees on both operands.
-
-> **Latency note:** The first AVG or COUNT query on a new table compiles the ZK circuit (~30-120s). The proxy logs `[PROXY] Compiling circuit...` while this happens. Subsequent requests reuse the compiled artifact. Set `ZEMTIK_INTENT_BACKEND=regex` if you want to skip the embedding model download on first proxy start.
+**Tip:** Set `ZEMTIK_INTENT_BACKEND=regex` to skip the embedding model download (~130 MB) on first proxy start.
 
 ---
 
@@ -760,12 +723,12 @@ http://localhost:4000/verify/<receipt_id>
 
 For receipts generated by v0.13.4 or later (which store a full `evidence_json` snapshot in `receipts.db`), the page shows:
 
-- **Proof status badge** — `VALID` (ZK SlowLane) or `FAST LANE ATTESTED` (FastLane)
+- **Proof status badge** — `FAST LANE ATTESTED` (FastLane; ZK SlowLane removed v0.25.0)
 - **Verified aggregate** — formatted with thousands separators (e.g. `$2,805,600`)
 - **Table** — extracted from `human_summary`
 - **Summary** — the `human_summary` plain-language description from the Evidence Pack
 - **Checks Performed** — ordered list of every cryptographic check that ran
-- **Attestation Hash** — the BabyJubJub EdDSA attestation hash (FastLane) or circuit/bb metadata (ZK SlowLane)
+- **Attestation Hash** — Ed25519 attestation hash (FastLane)
 - **Evidence Pack JSON** — collapsible raw JSON accordion with the full `EvidencePack`
 - **Back link** — returns to `/receipts`
 
@@ -900,7 +863,7 @@ This prints a block like:
 [ZEMTIK] Schema validation
   └ acme_transactions: 14,823 rows — OK
   └ acme_invoices: 0 rows — WARNING: empty table
-  └ ZK tools: nargo=✓ bb=✓
+  └ ZK tools: not required (removed in v0.25.0)
 ```
 
 Exit code 0 = all clear. Exit code 1 = warnings to fix. Run this before the customer demo.
@@ -991,7 +954,7 @@ curl -X POST http://localhost:4000/v1/chat/completions \
 
 ## MCP Attestation Proxy (Claude Desktop)
 
-Zemtik ships an MCP server (`zemtik mcp` / `zemtik mcp-serve`) that wraps every tool call with BabyJubJub EdDSA attestation. This lets Claude Desktop users run audited, SSRF-safe tool execution without routing chat through the Zemtik proxy.
+Zemtik ships an MCP server (`zemtik mcp` / `zemtik mcp-serve`) that wraps every tool call with Ed25519 attestation. This lets Claude Desktop users run audited, SSRF-safe tool execution without routing chat through the Zemtik proxy.
 
 ### Available tools
 
@@ -1069,7 +1032,7 @@ When `ZEMTIK_ANONYMIZER_ENABLED=1`, `zemtik_analyze` is exposed and Claude Deskt
 - Accepts raw text (max 100 KB)
 - Runs through the GLiNER/Presidio anonymizer sidecar (regex fallback if sidecar unavailable)
 - Returns `{"anonymized_text": "...", "entities_found": N, "entity_types": [...]}`
-- Attests the transformation (`sha256(raw)` + `sha256(tokenized)`) with BabyJubJub EdDSA
+- Attests the transformation (`sha256(raw)` + `sha256(tokenized)`) with Ed25519
 - Persists an audit record in `mcp_audit.db`
 
 **Constraints:**

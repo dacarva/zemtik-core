@@ -1,5 +1,9 @@
 # Zemtik
 
+> **License change — v0.25.0:** zemtik-core is now distributed under [BUSL-1.1](LICENSE).
+> Internal self-hosted use and SI deployments (with Zemtik subscription) remain free.
+> Versions 0.1–0.24 remain MIT-licensed. See [docs/LICENSING.md](docs/LICENSING.md) for details.
+>
 > A Rust proxy that keeps sensitive data out of LLM API calls — two ways: (1) for structured database queries, it computes an aggregate locally and sends only the proven number; (2) for documents and conversations, it tokenizes PII before the prompt leaves the host. Neither raw rows nor raw personal identifiers ever reach the model.
 
 Every enterprise that queries an LLM with internal data creates a **shadow copy** of proprietary records on third-party infrastructure. For financial institutions, healthcare providers, and legal teams, this is a legal problem. Raw transaction rows cannot leave a regulated perimeter. Patient names, tax IDs, and contract parties cannot appear in a cloud LLM's context window.
@@ -49,7 +53,7 @@ ZEMTIK_LLM_PROVIDER=anthropic docker compose up --build
 
 | Image | Command | Size | Notes |
 |---|---|---|---|
-| Default (regex intent) | `docker compose up --build` | ~150 MB | No model download. **This is the variant published to GHCR.** |
+| Default (regex intent) | `docker compose up --build` | ~150 MB | No model download. **This is the variant published to GHCR.** Starts proxy on `:4000` with Ed25519 FastLane attestation. |
 | Semantic intent (BGE-small-en) | `docker build --build-arg BUILD_FEATURES=embed --build-arg BUILDER_IMAGE=ubuntu:24.04 --build-arg RUNTIME_IMAGE=ubuntu:24.04 -t zemtik:embed .` | ~450 MB + 130 MB first-start download | Requires glibc 2.38+ (ubuntu:24.04). Local build only — not published to GHCR. |
 | Anonymizer — CPU (pre-built) | `ZEMTIK_ANONYMIZER_ENABLED=true docker compose --profile anonymizer up` | ~900 MB sidecar | Pulls `ghcr.io/dacarva/zemtik-sidecar:latest` automatically. `linux/amd64` only. CPU inference ~2–4s. |
 | Anonymizer — GPU (local build) | `INSTALL_CUDA=true DOCKER_BUILDKIT=1 docker compose --profile anonymizer build --secret id=hf_token,env=HF_TOKEN && ZEMTIK_ANONYMIZER_ENABLED=true docker compose --profile anonymizer up` | ~900 MB sidecar | CUDA 12.4, driver ≥ 550, `nvidia-container-toolkit` required. GPU inference ~50–100ms. Set `HF_TOKEN` for authenticated model CDN. |
@@ -359,4 +363,10 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full stable API referen
 
 ## License
 
-[BUSL-1.1](LICENSE) — Copyright (c) 2026 Zemtik Contributors. Non-production use free; see LICENSE for terms.
+[![License: BUSL-1.1](https://img.shields.io/badge/License-BUSL_1.1-blue.svg)](LICENSE)
+
+[BUSL-1.1](LICENSE) — © 2026 Zemtik.
+Internal self-hosted use and SI deployments (with Zemtik commercial subscription) are permitted.
+Offering zemtik-core as a managed service to third parties requires a commercial license.
+Converts to Apache 2.0 on 2030-05-25. See [docs/LICENSING.md](docs/LICENSING.md) for use grant details.
+Commercial licensing: david@zemtik.com

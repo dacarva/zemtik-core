@@ -1,3 +1,7 @@
+> **⚠️ Deprecated — removed in v0.25.0.** The ZK circuit pipeline (Noir circuits, Barretenberg, nargo/bb) was removed in zemtik-core v0.25.0. This document is preserved as a historical reference only. All production routes now use FastLane with Ed25519 attestation. See [CHANGELOG](../CHANGELOG.md) and [ARCHITECTURE.md](ARCHITECTURE.md) for current architecture.
+
+---
+
 # ZK Circuits Reference
 
 **Document type:** Technical reference  

@@ -89,3 +89,32 @@ fn test_fast_lane_checks_performed_ed25519() {
     assert_eq!(checks[2], "aggregate_only_enforcement");
     assert_eq!(checks[3], "ed25519_attestation", "v0.25.0: Ed25519, not BabyJubJub");
 }
+
+/// Old EvidencePack JSON without evidence_version field must deserialize as version 2.
+/// Guards the serde default path for legacy DB receipts written by v0.7–v0.24.
+#[test]
+fn test_evidence_version_backward_compat_default() {
+    let json = r#"{
+        "receipt_id": "test-id",
+        "engine_used": "fast_lane",
+        "aggregate": 1000,
+        "row_count": 10,
+        "attestation_hash": null,
+        "proof_hash": null,
+        "key_id": "abc",
+        "schema_config_hash": "def",
+        "timestamp": "2025-01-01T00:00:00Z",
+        "zemtik_confidence": null,
+        "outgoing_prompt_hash": null,
+        "data_exfiltrated": 0,
+        "privacy_model": "architectural_isolation",
+        "human_summary": "old receipt",
+        "checks_performed": ["intent_classification"],
+        "llm_provider": "openai"
+    }"#;
+    let pack: EvidencePack = serde_json::from_str(json).expect("deserialize legacy pack");
+    assert_eq!(
+        pack.evidence_version, 2,
+        "legacy pack without evidence_version field must default to 2"
+    );
+}

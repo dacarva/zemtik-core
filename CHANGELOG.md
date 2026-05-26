@@ -2,14 +2,34 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.25.1] - 2026-05-26
+
+### Fixed
+
+- **`keys.rs` durability**: `load_or_generate_key()` now calls `sync_all()` after `write_all()` when
+  creating a new `bank_sk` file. A crash between write and flush previously left a 0-byte file,
+  causing permanent startup failure on the next run.
+- **README receipt-mode regression**: Conflict resolution in v0.25.0 kept "Two kinds of receipts"
+  section and Docker table rows referencing `ZEMTIK_MODE=receipt` and port `:4002`.
+  Both removed — receipt mode was deleted in v0.24.0.
+- **ARCHITECTURE.md tunnel row**: "FORK 2 runs ZK verification" corrected to FastLane verification.
+- **Docs attestation formula**: `attestation_hash` documented as `hex(SHA-256(sig.to_bytes()))` —
+  SHA-256 over the 64 raw Ed25519 signature bytes, then hex-encoded.
+- **Docs AVG agg_fn**: Corrected to document startup Exit 1 (not runtime 422) for `agg_fn=AVG`.
+- **CI `cargo-deny`**: Added missing `tool: cargo-deny` to SHA-pinned install-action step.
+- **Docker**: Removed deleted `circuit/` COPY directives and stale ZK tool references.
+
 ## [0.25.0] - 2026-05-25
 
 ### License change
 
-- **BUSL-1.1**: zemtik-core is now released under the Business Source License 1.1.
-  Production use requires a commercial license; non-production use is free.
-  The license converts to Apache-2.0 four years after each release date.
-  See `LICENSE` for the full terms and the Additional Use Grant.
+- **BUSL-1.1**: zemtik-core v0.25.0+ is released under the Business Source License 1.1.
+  Internal self-hosted production use is permitted under the Additional Use Grant.
+  System integrators may deploy on behalf of end customers with a valid Zemtik
+  commercial subscription. Offering zemtik-core as a managed service to third parties
+  requires a commercial license. The license converts to Apache 2.0 on 2030-05-25.
+  See [`LICENSE`](LICENSE) for full terms and [`docs/LICENSING.md`](docs/LICENSING.md)
+  for a plain-language FAQ. Versions 0.1–0.24 remain MIT-licensed.
 
 ### Breaking changes
 

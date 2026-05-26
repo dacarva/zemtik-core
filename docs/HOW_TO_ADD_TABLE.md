@@ -10,20 +10,20 @@
 
 - Zemtik proxy running and responding to requests (see [Getting Started](GETTING_STARTED.md))
 - `~/.zemtik/schema_config.json` exists (copy from `schema_config.example.json` if not)
-- You know whether the table contains sensitive data (determines FastLane vs ZK SlowLane routing)
+- You know whether the table contains sensitive data (determines routing sensitivity; all routes use FastLane since v0.25.0)
 
 ---
 
 ## Step 1 — Choose a table key and sensitivity
 
-Pick a short, lowercase, underscore-separated key. This becomes the category identifier — the circuit uses a Poseidon BN254 hash of this string, so any key works without a code change.
+Pick a short, lowercase, underscore-separated key. This becomes the category identifier used by FastLane — any key works without a code change.
 
 Choose sensitivity based on your data classification policy:
 
 | Sensitivity | Engine | Description |
 |-------------|--------|-------------|
-| `"low"` | FastLane | BabyJubJub attestation, no ZK proof. Sub-50ms. Use for non-critical operational data. |
-| `"critical"` | ZK SlowLane | Full UltraHonk proof. ~17–20s. Use for PII, financials, legally sensitive data. |
+| `"low"` | FastLane | Ed25519 attestation. Sub-50ms. Use for non-critical operational data. |
+| `"critical"` | FastLane | Ed25519 attestation (ZK SlowLane removed in v0.25.0). ~50ms. Use for PII, financials, legally sensitive data. |
 
 ---
 
@@ -56,19 +56,17 @@ Open `~/.zemtik/schema_config.json` and add an entry under `"tables"`:
 
 ### Field guidance
 
-**`agg_fn`** — Aggregation function. Valid values: `"SUM"` (default), `"COUNT"`, `"AVG"`. Case-sensitive, uppercase required.
+**`agg_fn`** — Aggregation function. Valid values: `"SUM"` (default), `"COUNT"`. Case-sensitive, uppercase required. `"AVG"` was removed in v0.25.0 — using it causes startup Exit 1.
 
-| Value | What it computes | ZK SlowLane (critical) | FastLane (low) | Latency (critical) |
-|-------|-----------------|----------------------|----------------|-------------------|
-| `"SUM"` | Sum of `value_column` | Yes — single ZK proof | Yes | ~17-20s |
-| `"COUNT"` | Count of matching rows | Yes — single ZK proof | Yes | ~17-20s |
-| `"AVG"` | Average of `value_column` | Yes — composite: SUM proof + COUNT proof + BabyJubJub attestation | Not supported | ~40-120s |
+| Value | What it computes | FastLane (low) | FastLane (critical) | Latency |
+|-------|-----------------|----------------|---------------------|---------|
+| `"SUM"` | Sum of `value_column` | Yes | Yes | ~50ms |
+| `"COUNT"` | Count of matching rows | Yes | Yes | ~50ms |
+| `"AVG"` | Average of `value_column` | Not supported (removed in v0.25.0) | Not supported (removed in v0.25.0) | N/A |
 
-> **COUNT semantics:** The ZK circuit counts rows where `value_column` is non-null. Use a primary key or a guaranteed non-nullable column. SQL `COUNT(nullable_col)` skips nulls; the ZK circuit does the same, but an unexpected null will produce a lower count than `COUNT(*)`. For critical tables, use a column you know is always populated.
+> **COUNT semantics:** FastLane counts rows where `value_column` is non-null. Use a primary key or a guaranteed non-nullable column. SQL `COUNT(nullable_col)` skips nulls; FastLane does the same, but an unexpected null will produce a lower count than `COUNT(*)`. Use a column you know is always populated.
 
-> **AVG evidence model:** AVG produces two independent ZK proofs (one for the numerator SUM, one for the denominator COUNT). Each proof is independently verifiable with `zemtik verify`. The division step (`avg = sum / count`) is attested with a BabyJubJub signature. The response includes `sum_proof_hash`, `count_proof_hash`, and `avg_evidence_model: "zk_composite+attestation"`.
-
-**`sensitivity`** — Use `"critical"` for any table that needs ZK proof. Since Sprint 2, the circuit hashes the table key string with Poseidon BN254, so any key you define here works with ZK SlowLane — no circuit change needed. Use `"low"` for tables where a fast attestation is sufficient.
+**`sensitivity`** — Use `"critical"` for tables with PII, financials, or legally sensitive data. Both `"low"` and `"critical"` route to FastLane since v0.25.0 (ZK SlowLane removed). Any key you define works without a code change.
 
 **`aliases`** — Add the terms users will actually type. Include abbreviations and synonyms. The intent engine matches these case-insensitively as substrings.
 
@@ -138,7 +136,7 @@ Check the `evidence` field in the response:
 }
 ```
 
-If `zemtik_confidence` is below `0.65` (the default threshold), the query falls through to ZK SlowLane. Improve matching by adding more `example_prompts` or more specific `aliases`.
+If `zemtik_confidence` is below `0.65` (the default threshold), the query falls through. Improve matching by adding more `example_prompts` or more specific `aliases`.
 
 ---
 
@@ -156,14 +154,14 @@ The intent engine could not match any table. Check that:
 - The proxy was restarted after editing `schema_config.json`
 - The `description` field is present and accurate
 
-### ZK SlowLane returns an error for my new table
+### FastLane returns an error for my new table
 
 Check that:
 - The table key in `schema_config.json` is lowercase and underscore-separated (e.g. `vendor_invoices`, not `Vendor Invoices`).
 - The proxy was restarted after editing `schema_config.json`.
-- The `sensitivity` field is set to `"critical"`.
+- The `sensitivity` field is set to `"critical"` or `"low"` as appropriate.
 
-The circuit computes a Poseidon BN254 hash of the table key string at proof time, so any key you define works without a code change.
+Note: ZK SlowLane and Poseidon BN254 hashing were removed in v0.25.0. All routes now use FastLane with Ed25519 attestation.
 
 ### The regex backend doesn't match my table
 
