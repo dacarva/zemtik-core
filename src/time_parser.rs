@@ -23,7 +23,7 @@
 /// | (unrecognized)    | "recently"      | Returns `TimeAmbiguousError`             |
 ///
 /// Unrecognized time-signaling words trigger `TimeAmbiguousError`, which the
-/// caller maps to `IntentError::TimeRangeAmbiguous` → proxy routes to ZK SlowLane.
+/// caller maps to `IntentError::TimeRangeAmbiguous` → proxy returns 400 or routes to GeneralLane.
 use std::sync::LazyLock;
 
 use chrono::{Datelike, Duration, TimeZone, Utc};
@@ -114,7 +114,7 @@ static RE_AMBIGUOUS_TIME: LazyLock<Regex> = LazyLock::new(|| {
 enum TimeParseResult {
     /// A supported time expression was found and resolved.
     Matched(TimeRange),
-    /// An unrecognized time-signaling word was found (triggers ZK SlowLane routing).
+    /// An unrecognized time-signaling word was found (triggers TimeRangeAmbiguous error).
     Ambiguous,
     /// No time expression at all — callers decide the default.
     NotFound,

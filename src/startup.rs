@@ -83,20 +83,9 @@ pub async fn run_startup_validation(
         };
     }
 
-    // Warn about missing ZK tools only when validation is actually running (not in skip/SQLite modes).
-    if !config.skip_circuit_validation && (!nargo_ok || !bb_ok) {
-        let missing: Vec<&str> = [(!nargo_ok).then_some("nargo"), (!bb_ok).then_some("bb")]
-            .into_iter()
-            .flatten()
-            .collect();
-        eprintln!(
-            "[PROXY] WARNING: ZK tools not installed: {}. \
-             Tables with sensitivity=\"critical\" will return HTTP 500. \
-             Set ZEMTIK_SKIP_CIRCUIT_VALIDATION=1 for FastLane-only mode, \
-             or rebuild with INSTALL_ZK_TOOLS=true to enable ZK SlowLane.",
-            missing.join(", ")
-        );
-    }
+    // nargo/bb are no longer required since ZK SlowLane was removed in v0.25.0.
+    // ZEMTIK_SKIP_CIRCUIT_VALIDATION is retained for backward-compat but is a no-op.
+    let _ = (nargo_ok, bb_ok, &config.skip_circuit_validation);
 
     // Validate example_prompts presence (warns when embedding backend falls back to regex).
     for (key, tc) in &schema.tables {

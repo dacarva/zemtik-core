@@ -6,7 +6,7 @@ Every enterprise that queries an LLM with internal data creates a **shadow copy*
 
 Zemtik intercepts every request at the proxy layer and enforces two complementary controls:
 
-**For structured data queries** — Intent is extracted from the natural-language prompt, the matching table is queried locally for an aggregate (`SUM`, `COUNT`, or `AVG`), and only that number reaches the model. On the ZK SlowLane, a Noir + UltraHonk proof cryptographically binds the aggregate to the source rows. On the FastLane, a key-bound BabyJubJub signature receipt is produced. Raw rows never leave the Zemtik process on either path.
+**For structured data queries** — Intent is extracted from the natural-language prompt, the matching table is queried locally for an aggregate (`SUM` or `COUNT`), and only that number reaches the model. An Ed25519 attestation signs the aggregate and query descriptor. Raw rows never leave the Zemtik process.
 
 **For documents and conversations** — The GLiNER/Presidio sidecar detects PII (names, tax IDs, dates, organizations, financial identifiers) and replaces each entity with a typed `[[Z:xxxx:n]]` token before the prompt is forwarded. The model reasons over tokens, not raw identifiers. This covers contract review, legal analysis, HR document summarization, and multi-turn chat.
 
@@ -51,7 +51,6 @@ ZEMTIK_LLM_PROVIDER=anthropic docker compose up --build
 |---|---|---|---|
 | Default (regex intent) | `docker compose up --build` | ~150 MB | No model download. **This is the variant published to GHCR.** |
 | Semantic intent (BGE-small-en) | `docker build --build-arg BUILD_FEATURES=embed --build-arg BUILDER_IMAGE=ubuntu:24.04 --build-arg RUNTIME_IMAGE=ubuntu:24.04 -t zemtik:embed .` | ~450 MB + 130 MB first-start download | Requires glibc 2.38+ (ubuntu:24.04). Local build only — not published to GHCR. |
-| ZK SlowLane | `docker build --build-arg INSTALL_ZK_TOOLS=true -t zemtik:zk .` | +300 MB | Adds nargo + bb. Local build only — not published to GHCR. |
 | Anonymizer — CPU (pre-built) | `ZEMTIK_ANONYMIZER_ENABLED=true docker compose --profile anonymizer up` | ~900 MB sidecar | Pulls `ghcr.io/dacarva/zemtik-sidecar:latest` automatically. `linux/amd64` only. CPU inference ~2–4s. |
 | Anonymizer — GPU (local build) | `INSTALL_CUDA=true DOCKER_BUILDKIT=1 docker compose --profile anonymizer build --secret id=hf_token,env=HF_TOKEN && ZEMTIK_ANONYMIZER_ENABLED=true docker compose --profile anonymizer up` | ~900 MB sidecar | CUDA 12.4, driver ≥ 550, `nvidia-container-toolkit` required. GPU inference ~50–100ms. Set `HF_TOKEN` for authenticated model CDN. |
 | MCP attestation server | `export ZEMTIK_MCP_API_KEY=<secret> && docker compose --profile mcp up` | no extra image | Reuses proxy image; exposes port 4001; `ZEMTIK_MCP_API_KEY` required |
@@ -72,32 +71,23 @@ flowchart TD
         Anon["Anonymizer\n(if enabled)\nPII → [[Z:xxxx:n]] tokens"]
         Intent["Intent extraction\n+ routing\nschema_config.json sensitivity"]
 
-        subgraph FastLane["FastLane  (sensitivity: low)"]
+        subgraph FastLane["FastLane  (all data-lane tables, v0.25.0+)"]
             FL1["DB aggregate query\nSUM or COUNT"]
-            FL2["BabyJubJub EdDSA\nsign(aggregate +\nquery descriptor)\nNO ZK proof"]
+            FL2["Ed25519 sign\n(aggregate +\nquery descriptor)"]
             FL3["< 50ms"]
             FL1 --> FL2 --> FL3
         end
 
-        subgraph ZKSlow["ZK SlowLane  (sensitivity: critical)"]
-            ZK1["Transaction DB\nraw rows as private\nwitnesses — never sent"]
-            ZK2["BabyJubJub batch sign\n+ Noir ZK Circuit\n+ UltraHonk proof"]
-            ZK3["~17s on CPU"]
-            ZK1 --> ZK2 --> ZK3
-        end
-
         subgraph General["General Lane  (zemtik_mode: document or no table match)"]
-            GL1["Forward to LLM\nno data query, no ZK proof\nPII already tokenized"]
+            GL1["Forward to LLM\nno data query\nPII already tokenized"]
         end
 
         Anon --> Intent
-        Intent -->|"sensitivity: low"| FastLane
-        Intent -->|"sensitivity: critical"| ZKSlow
+        Intent -->|"table matched"| FastLane
         Intent -->|"zemtik_mode: document\nor ZEMTIK_GENERAL_PASSTHROUGH"| General
     end
 
     FL3 -->|"aggregate + attestation_hash\ndata_exfiltrated: 0"| LLM
-    ZK3 -->|"aggregate + proof_hash\ndata_exfiltrated: 0"| LLM
     GL1 -->|"tokenized prompt\nno raw data"| LLM
 
     LLM["LLM API\nOpenAI (default) or Anthropic Claude\n(ZEMTIK_LLM_PROVIDER)"]
@@ -107,33 +97,31 @@ flowchart TD
 
 | Lane | Trigger | Privacy mechanism | Latency |
 |---|---|---|---|
-| **ZK SlowLane** | `"sensitivity": "critical"` in `schema_config.json` | Noir + UltraHonk proof; raw rows as private witnesses (v1: witnesses generated; proof generation via `bb prove` blocked upstream — see Known Limitations) | ~17–20s |
-| **FastLane** | `"sensitivity": "low"` | Key-bound BabyJubJub signature receipt; no ZK constraint | < 50ms |
+| **FastLane** | All data-lane tables (v0.25.0+) | Ed25519 attestation; aggregate only transmitted | < 50ms |
 | **General Passthrough** | No table match + `ZEMTIK_GENERAL_PASSTHROUGH=1` | Anonymizer only; no data query | LLM latency |
 | **Document Mode** | `"zemtik_mode": "document"` in request | Anonymizer only; skips intent routing | LLM latency |
 | **Tunnel Mode** | `ZEMTIK_MODE=tunnel` | **None — measurement only.** FORK 1 forwards request unmodified; FORK 2 runs ZK verification in background | Zero added latency |
 | **Unified Receipts** | Always-on (v0.24.0+) | RFC6962 Merkle tree over all request/response SHA-256 hashes; Ed25519-signed session receipt persisted to SQLite on every `zemtik proxy` invocation | LLM latency |
 
-On ZK and FastLane paths, raw transaction rows never leave the Zemtik process. **Tunnel Mode is a measurement mode, not a privacy enforcement mode** — use Standard Mode to enforce the perimeter. **Unified Receipts** (v0.24.0+) generate a cryptographic audit trail for every request without requiring `schema_config.json` — `ZEMTIK_MODE=receipt` is removed. See [docs/RECEIPT_QUICKSTART.md](docs/RECEIPT_QUICKSTART.md).
+On all data-lane paths, raw transaction rows never leave the Zemtik process. **Tunnel Mode is a measurement mode, not a privacy enforcement mode** — use Standard Mode to enforce the perimeter. **Unified Receipts** (v0.24.0+) generate a cryptographic audit trail for every request without requiring `schema_config.json` — `ZEMTIK_MODE=receipt` is removed. See [docs/RECEIPT_QUICKSTART.md](docs/RECEIPT_QUICKSTART.md).
 
 ---
 
-## Two Lanes: FastLane vs ZK SlowLane
+## Data Lane: FastLane (v0.25.0+)
 
-| | FastLane | ZK SlowLane |
-|---|---|---|
-| Raw rows sent to LLM | Never | Never |
-| Aggregate is sensitive | No — if yes, use ZK | Yes |
-| Cryptographic proof of correct computation | No | Yes — UltraHonk |
-| AVG supported | No | Yes (composite: SUM + COUNT proofs + BabyJubJub attestation for division) |
-| Latency | < 50ms | ~17–20s |
-| Config (`schema_config.json`) | `"sensitivity": "low"` | `"sensitivity": "critical"` |
+All data-lane queries use FastLane with Ed25519 attestation. The ZK SlowLane (Noir + UltraHonk) was removed in v0.25.0.
 
-Unknown tables not in `schema_config.json` always route to ZK SlowLane (fail-secure).
+| | FastLane |
+|---|---|
+| Raw rows sent to LLM | Never |
+| Cryptographic attestation | Ed25519 signature over aggregate + metadata |
+| AVG supported | No — use SUM or COUNT |
+| Latency | < 50ms |
+| Config (`schema_config.json`) | `"sensitivity"` field retained for compat; ignored for routing |
 
-> **FastLane warning:** no circuit constraint prevents a malicious operator from signing an arbitrary aggregate. Use FastLane only for non-sensitive aggregates where an honest-prover model is acceptable.
+Unknown tables not in `schema_config.json` route to the General Passthrough lane (if `ZEMTIK_GENERAL_PASSTHROUGH=1`) or return 400.
 
-See [docs/ZK_CIRCUITS.md](docs/ZK_CIRCUITS.md) for circuit internals, trust model, and offline verification.
+> **Attestation model:** Ed25519 signs the aggregate and query descriptor but does not generate a zero-knowledge proof of computation. An honest-prover model applies. For ZK proof requirements, contact [david@zemtik.com](mailto:david@zemtik.com).
 
 ---
 
@@ -186,7 +174,7 @@ Supported: PDF (text-layer), DOCX, plain text. Max 25 MB for PDF/DOCX, 10 MB for
 
 ### Manual install (developers)
 
-Zemtik ships an MCP server that reads PDF, DOCX, and plain text files with optional PII anonymization. Every tool call is signed with a BabyJubJub EdDSA signature and logged to `~/.zemtik/mcp_audit.db` as a tamper-evident audit trail (no ZK proof is generated for MCP reads).
+Zemtik ships an MCP server that reads PDF, DOCX, and plain text files with optional PII anonymization. Every tool call is signed with an Ed25519 signature and logged to `~/.zemtik/mcp_audit.db` as a tamper-evident audit trail.
 
 ```bash
 export ZEMTIK_MCP_API_KEY=$(openssl rand -hex 32)
@@ -216,13 +204,13 @@ See [docs/MCP_ATTESTATION.md](docs/MCP_ATTESTATION.md) for full setup, audit rec
 
 | Industry | What stays private | Lane |
 |---|---|---|
-| **Healthcare** | Patient identifiers, individual claim amounts | ZK SlowLane |
-| **Legal** | Matter IDs, attorney-client assignments | ZK SlowLane + anonymizer |
-| **Insurance** | Policy holder IDs, individual payouts | ZK SlowLane |
+| **Healthcare** | Patient identifiers, individual claim amounts | FastLane + anonymizer |
+| **Legal** | Matter IDs, attorney-client assignments | FastLane + anonymizer |
+| **Insurance** | Policy holder IDs, individual payouts | FastLane + anonymizer |
 | **E-commerce** | Customer IDs, purchase history | FastLane |
-| **Government / Defense** | Contractor identities, program funding | ZK SlowLane |
-| **Pharma / Biotech** | Trial IDs, per-compound pipeline spend | ZK SlowLane |
-| **Fintech / Crypto** | Wallet addresses, transaction counterparties | ZK SlowLane |
+| **Government / Defense** | Contractor identities, program funding | FastLane + anonymizer |
+| **Pharma / Biotech** | Trial IDs, per-compound pipeline spend | FastLane + anonymizer |
+| **Fintech / Crypto** | Wallet addresses, transaction counterparties | FastLane + anonymizer |
 
 > **Regulatory citations** indicate where Zemtik's controls are relevant — not that Zemtik constitutes HIPAA, GDPR, FedRAMP, or other compliance. Consult legal counsel to assess applicability.
 >
@@ -246,15 +234,10 @@ See [docs/INDUSTRY_USE_CASES.md](docs/INDUSTRY_USE_CASES.md) for SQL schemas, `s
 
 ## Measured Performance
 
-Numbers from `audit/2026-03-25T17-46-43Z.json`:
-
 | Metric | Value |
 |---|---|
-| Transactions processed | 500 (10 × 50) — hard circuit limit |
-| Circuit execution | 2.4s |
-| Full pipeline (DB → proof → AI response) | ~20s |
-| Proof scheme | UltraHonk (Barretenberg v4) |
-| Proof status | `nargo execute`: **VALID** — all constraints satisfied. `bb prove`: blocked upstream (`eddsa v0.1.3` × Barretenberg v4; tracked). |
+| FastLane latency (DB → attestation → AI response) | < 50ms |
+| Attestation scheme | Ed25519 (v0.25.0+) |
 | Raw rows sent to LLM | **0** |
 
 ---
@@ -263,9 +246,7 @@ Numbers from `audit/2026-03-25T17-46-43Z.json`:
 
 | Component | Technology | Version |
 |---|---|---|
-| ZK circuit | Noir | 1.0.0-beta.19 |
-| Proof backend | Barretenberg (UltraHonk) | v4.0.0-nightly |
-| Signature scheme | BabyJubJub EdDSA + Poseidon | BN254 |
+| Attestation scheme | Ed25519 (RFC 8032) | ed25519-dalek 2 |
 | Proxy / orchestrator | Rust + Axum | 1.70+ / 0.8 |
 | Database | SQLite (in-memory) or Supabase (PostgREST) | — |
 | LLM inference (default) | OpenAI `gpt-5.4-nano` | Chat Completions API |
@@ -275,21 +256,18 @@ Numbers from `audit/2026-03-25T17-46-43Z.json`:
 
 ## Known Limitations (POC)
 
-- **`bb prove` blocked** — `eddsa v0.1.3` × Barretenberg v4+ incompatibility. `nargo execute` validates all constraints. Unblocked when upstream library updates.
-- **Hard 500-row circuit limit** — queries matching > 500 rows error. See [docs/SCALING.md](docs/SCALING.md).
 - **No raw Postgres connector** — supports `sqlite` (demo) and `supabase` (PostgREST). Native `sqlx` connector planned for v2.
-- **File-based signing key** — `~/.zemtik/keys/bank_sk`. A compromised file produces validly-signed but fraudulent proofs. Production requires HSM/KMS.
-- **Aggregation support** — FastLane: `SUM`, `COUNT`. ZK SlowLane: `SUM`, `COUNT`, `AVG` (composite). No JOINs or GROUP BY.
+- **File-based signing key** — `~/.zemtik/keys/bank_sk`. A compromised file produces validly-signed but fraudulent attestations. Production requires HSM/KMS.
+- **Aggregation support** — FastLane: `SUM`, `COUNT`. No AVG, no JOINs, no GROUP BY.
 - **CLI pipeline hardcoded** — 500 txs, client 123, `aws_spend`, Q1 2024. Proxy mode supports arbitrary tables via `schema_config.json`.
-- **Local CPU proving** — ~17s per query. Sub-second latency requires GPU/FPGA on-prem. See [docs/SCALING.md](docs/SCALING.md).
-- **Public-input sidecar not committed** — category, time range, and table name are not cryptographically committed by the ZK circuit (tracked).
+- **Ed25519 attestation model** — signs the aggregate and query descriptor; does not generate a zero-knowledge proof of computation. An honest-prover model applies.
 - **Anonymizer: partial entity detection** — compound ORG names and abbreviated identifiers may be partially tokenized. Verify via `/v1/anonymize/preview`.
 
 ---
 
 ## Zemtik Enterprise
 
-This repository is the MIT-licensed core layer. The commercial product adds:
+This repository is licensed under BUSL-1.1 (source-available; non-production use free). The commercial product adds:
 
 | Feature | Description |
 |---|---|
@@ -381,4 +359,4 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full stable API referen
 
 ## License
 
-[MIT](LICENSE) — Copyright (c) 2026 Zemtik Contributors
+[BUSL-1.1](LICENSE) — Copyright (c) 2026 Zemtik Contributors. Non-production use free; see LICENSE for terms.

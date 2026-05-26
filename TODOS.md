@@ -1,5 +1,63 @@
 # TODOS
 
+## v0.25.0 follow-up — deferred from feat/license-update (2026-05-26, /ship)
+
+These 6 items were NOT DONE in the v0.25.0 plan and deferred to a follow-up PR.
+
+### P1 — install.sh: remove stale ZK tool references
+- **What:** `install.sh` still contains `mkdir -p $CIRCUIT_DIR`, nargo/bb copy blocks, and "ZK" echo strings that reference removed tooling.
+- **Why:** Confuses source-build users who follow the script and wonder why nargo/bb steps exist. Misleads CI pipelines that source install.sh.
+- **Fix:** Remove `INSTALL_ZK_TOOLS` conditional blocks, `nargo`/`bb` copy/check logic, `circuit/` mkdir, and related echo strings from `install.sh`.
+- **Effort:** XS (CC: ~5min)
+- **Priority:** P1 — ships in v0.25.1
+
+### ~~P1 — Dockerfile: remove stale ZK tool references~~ DONE in feat/license-update (2026-05-26)
+
+### P1 — NOTICE: add explicit MIT→BUSL version boundary statement
+- **What:** `NOTICE` file exists and references BUSL-1.1 but does not explicitly state: "The MIT License applies to versions 0.1 through 0.24.0 only. Starting with version 0.25.0, zemtik-core is licensed under the Business Source License 1.1."
+- **Why:** Without this statement, the NOTICE is ambiguous about which version the license transition applies to. Legal clarity requires it.
+- **Fix:** Add one paragraph to `NOTICE` with the explicit version boundary.
+- **Effort:** XS (CC: ~2min)
+- **Priority:** P1 — legal clarity
+
+### P2 — docs/LICENSING.md: 7-question FAQ
+- **What:** Create `docs/LICENSING.md` with a 7-question FAQ covering: what BUSL-1.1 means, what the Change Date is, what the Additional Use Grant permits, how the zemtik.com/pricing definition works, what happens to MIT-licensed versions, and how contributors are affected.
+- **Why:** Users and contributors need a plain-language FAQ. Identified in plan as PR2 scope.
+- **Effort:** S (CC: ~20min)
+- **Priority:** P2 — ships in v0.25.1 or follow-up
+
+### P2 — README: add 30-day notice banner for license change
+- **What:** Add a brief banner at the top of README.md noting the v0.25.0 license change from MIT to BUSL-1.1 with a link to the NOTICE and docs/LICENSING.md.
+- **Why:** Existing users who pull the repo after v0.25.0 should immediately see the license change. Identified as PR3 comms item.
+- **Effort:** XS (CC: ~5min)
+- **Priority:** P2
+
+### P2 — Test: evidence_version serde backward compat (missing field → 2)
+- **What:** Add a unit test to `tests/test_evidence.rs` that deserializes an `EvidencePack` JSON object **without** the `evidence_version` field and asserts the deserialized value equals `2` (the serde default).
+- **Why:** The `default_evidence_version()` function's behavior is critical for reading legacy DB receipts. No test currently exercises the "missing field deserializes as 2" path.
+- **Effort:** XS (CC: ~5min)
+- **Priority:** P2
+
+### P2 — Docs: update BabyJubJub/ZK references to Ed25519 across docs/ (found by /ship docs scan, 2026-05-26)
+- **What:** Many docs still describe BabyJubJub attestation as the current signing mechanism and reference nargo/bb/Noir/ZK proofs as active. Key files:
+  - `docs/ARCHITECTURE.md` — BabyJubJub at lines ~14, 44, 56, 129, 161, 206, 210, 223, 260, 280; ZK SlowLane described as active at ~12, 13, 16, 57, 82, 84, 94, 136, 166; `signing_version: 2` listed as current at ~161; `--circuit-dir` CLI flag at ~182
+  - `docs/CONFIGURATION.md` — `--circuit-dir` documented as active at ~16, 25, 83, 378
+  - `docs/CONCEPTS.md` — BabyJubJub at ~81, 95, 107
+  - `docs/GETTING_STARTED.md` — BabyJubJub at ~323, 351, 492, 520-521, 526, 679, 705, 709, 768, 994, 1072
+  - `docs/ZK_CIRCUITS.md` — entirely stale; describes removed ZK circuit architecture
+  - `docs/MCP_ATTESTATION.md` — BabyJubJub at ~42, 65, 87, 107, 131-132, 147-148, 198-199, 225, 243-289, 322, 342, 370
+  - `docs/COMPLIANCE_RECEIPT.md` — BabyJubJub at ~17, 35, 42, 78, 94, 98, 110, 112, 125-126
+  - `docs/EVIDENCE_PACK_AUDITOR_GUIDE.md` — BabyJubJub at ~38, 74, 79, 107-108, 131, 140, 144, 185, 253, 259, 296
+  - `docs/HOW_TO_ADD_TABLE.md` — BabyJubJub at ~25, 45, 65, 69
+  - `docs/SUPPORTED_QUERIES.md` — BabyJubJub at ~87, 104, 105, 118, 171
+  - `CLAUDE.md` line 126 — `signing_version: 2` in engine_fast.rs description
+- **Why:** Open-source users and contributors reading docs will see contradictory information. `ZK_CIRCUITS.md` is especially confusing — it documents a deleted subsystem as if active.
+- **Fix approach:** Update each file to replace BabyJubJub with Ed25519, replace `signing_version: 2` with `signing_version: 3`, add deprecation notices to ZK_CIRCUITS.md (or delete/archive it), remove `--circuit-dir` from CONFIGURATION.md.
+- **Effort:** M (CC: ~45min; many files but mechanical replacements)
+- **Priority:** P2 — ships before or with v0.25.1
+
+---
+
 ## P2 — Streaming requests produce no Merkle leaf (added 2026-05-21, /review)
 
 - **What:** Streaming responses (`"stream": true`) through `/v1/messages` and GeneralLane `/v1/chat/completions` skip `record_leaf`. The client receives the response correctly, but no leaf is appended to the active Merkle session. The receipt is signed with fewer leaves than actual API calls made.

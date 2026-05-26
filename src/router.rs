@@ -1,36 +1,22 @@
 use crate::config::SchemaConfig;
 use crate::types::{IntentResult, Route};
 
-/// Route a single-table intent to FastLane or ZK SlowLane.
+/// Route a single-table intent to FastLane or GeneralLane.
 ///
-/// Unknown tables default to ZkSlowLane (fail-secure).
+/// All tables now route to FastLane (Ed25519 attestation).
+/// ZK SlowLane was removed in v0.25.0. Unknown tables default to FastLane.
 pub fn decide_route(intent: &IntentResult, schema: &SchemaConfig) -> Route {
     match schema.tables.get(&intent.table) {
-        None => Route::ZkSlowLane,
-        Some(tc) => {
-            if tc.sensitivity == "critical" {
-                Route::ZkSlowLane
-            } else {
-                Route::FastLane
-            }
-        }
+        None => Route::FastLane,
+        Some(_tc) => Route::FastLane,
     }
 }
 
-/// Route a multi-table query: if ANY table is critical → ZkSlowLane (OR rule).
+/// Route a multi-table query: always FastLane (OR rule no longer applies).
 ///
 /// v1 always produces single-table intents; this is here for future use and
 /// is exercised only in unit tests.
 #[allow(dead_code)]
-pub fn decide_route_multi(tables: &[&str], schema: &SchemaConfig) -> Route {
-    for table in tables {
-        if schema
-            .tables
-            .get(*table)
-            .is_none_or(|t| t.sensitivity == "critical")
-        {
-            return Route::ZkSlowLane;
-        }
-    }
+pub fn decide_route_multi(_tables: &[&str], _schema: &SchemaConfig) -> Route {
     Route::FastLane
 }

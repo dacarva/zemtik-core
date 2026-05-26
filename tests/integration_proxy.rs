@@ -828,7 +828,9 @@ async fn general_passthrough_enabled_forwards_non_data_query() {
     // zemtik_meta injected into body.
     let meta = &body["zemtik_meta"];
     assert_eq!(meta["engine_used"], "general_lane");
-    assert_eq!(meta["zk_coverage"], "none");
+    // zk_coverage removed from zemtik_meta in v0.25.0 (ZK SlowLane deleted).
+    assert!(meta.get("zk_coverage").is_none() || meta["zk_coverage"] == serde_json::Value::Null,
+        "zk_coverage must not appear in general lane zemtik_meta after v0.25.0");
     assert_eq!(meta["reason"], "no_table_match");
     assert!(
         meta["receipt_id"].as_str().map(|s| !s.is_empty()).unwrap_or(false),
@@ -1196,7 +1198,7 @@ async fn verify_page_shows_general_lane_badge() {
     );
     assert!(
         html.contains("no_table_match") || html.contains("none"),
-        "/verify page must show zk_coverage or reason from evidence_json"
+        "/verify page must show no_table_match reason or none in evidence_json"
     );
 }
 

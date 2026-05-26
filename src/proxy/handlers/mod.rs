@@ -32,24 +32,9 @@ pub(super) async fn handle_verify(
     match receipt {
         None => Ok((StatusCode::NOT_FOUND, Html(render_not_found(&id))).into_response()),
         Some(r) => {
-            let readable = read_public_inputs_from_bundle(r.bundle_path.clone()).await;
-            Ok(Html(render_verify_page(&r, readable.as_ref())).into_response())
+            Ok(Html(render_verify_page(&r)).into_response())
         }
     }
-}
-
-async fn read_public_inputs_from_bundle(bundle_path: String) -> Option<serde_json::Value> {
-    tokio::task::spawn_blocking(move || {
-        let file = std::fs::File::open(&bundle_path).ok()?;
-        let mut archive = zip::ZipArchive::new(file).ok()?;
-        let mut entry = archive.by_name("public_inputs_readable.json").ok()?;
-        let mut bytes = Vec::new();
-        std::io::Read::read_to_end(&mut entry, &mut bytes).ok()?;
-        serde_json::from_slice::<serde_json::Value>(&bytes).ok()
-    })
-    .await
-    .ok()
-    .flatten()
 }
 
 /// Serve the /receipts page — browseable HTML list of all receipts.
@@ -229,10 +214,7 @@ pub(super) async fn handle_health(State(state): State<Arc<ProxyState>>) -> impl 
                 "row_count": t.row_count,
                 "warnings": t.warnings,
             })).collect::<Vec<_>>(),
-            "zk_tools": {
-                "nargo": sv.zk_tools.nargo,
-                "bb": sv.zk_tools.bb,
-            }
+            // zk_tools removed in v0.25.0: ZK SlowLane deleted, nargo/bb no longer required.
         });
         obj.insert("schema_validation".to_string(), sv_json);
     }
@@ -258,23 +240,17 @@ pub(super) async fn handle_passthrough() -> impl IntoResponse {
 /// GET /public-key — unauthenticated. No rate limit implemented (public keys are safe to expose).
 /// TODO: add per-IP rate limiting via governor if abuse is observed.
 ///
-/// Returns the ed25519 manifest signing public key and the BabyJubJub public key.
-/// Both derive from the same `bank_sk` seed via different algorithms.
-///   ed25519_manifest_pub — signs manifest.json in every v3 bundle
-///   babyjubjub_pub_x/y  — used for FastLane attestations (not ZK proofs)
+/// Returns the Ed25519 public key used for FastLane attestation and session signing.
+/// Derives from the same `bank_sk` seed via HKDF ("zemtik-manifest-signing-v1").
 ///
-/// Third-party auditors use this to independently verify bundle signatures without
-/// needing bb or nargo installed. See docs/ZK_CIRCUITS.md#independent-verification.
+/// Third-party auditors use this to independently verify attestation signatures
+/// without needing bb or nargo installed. ZK circuits were removed in v0.25.0.
 pub(super) async fn handle_public_key(State(state): State<Arc<ProxyState>>) -> impl IntoResponse {
-    // Both keys are precomputed at startup to avoid per-request scalar multiplication.
     Json(serde_json::json!({
-        "ed25519_manifest_pub": state.ed25519_manifest_pub_hex,
-        "manifest_key_id": state.manifest_key_id,
-        "babyjubjub_pub_x": state.bjj_pub_x,
-        "babyjubjub_pub_y": state.bjj_pub_y,
+        "ed25519_pub": state.ed25519_manifest_pub_hex,
+        "key_id": state.manifest_key_id,
         "algorithm": "ed25519",
-        "curve": "babyjubjub",
-        "_note": "ed25519_manifest_pub signs bundle manifests. babyjubjub_pub_x/y signs FastLane attestations. Both derive from the same bank_sk root via different algorithms.",
+        "_note": "ed25519_pub signs FastLane attestations and session Merkle roots. BabyJubJub removed in v0.25.0.",
         "created_at": chrono::Utc::now().to_rfc3339()
     }))
 }

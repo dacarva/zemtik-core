@@ -39,21 +39,11 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 # Create ~/.zemtik directory structure
 echo "[INSTALL] Creating ~/.zemtik directory structure..."
-mkdir -p "$ZEMTIK_HOME/circuit"
 mkdir -p "$ZEMTIK_HOME/runs"
 mkdir -p "$ZEMTIK_HOME/keys"
 mkdir -p "$ZEMTIK_HOME/receipts"
 mkdir -p "$ZEMTIK_HOME/.tmp"
 
-# Copy circuit source and vendor dependency (required for nargo)
-if [ -d "$SCRIPT_DIR/circuit" ]; then
-    echo "[INSTALL] Copying circuit files to $ZEMTIK_HOME/circuit/..."
-    cp -r "$SCRIPT_DIR/circuit/." "$ZEMTIK_HOME/circuit/"
-    # Remove any stale top-level Nargo.toml left by pre-v0.8 installs.
-    # The mini-circuit layout (sum/, count/, lib/) must NOT have a parent
-    # Nargo.toml — nargo would walk up to it and compile the wrong package.
-    rm -f "$ZEMTIK_HOME/circuit/Nargo.toml"
-fi
 if [ -d "$SCRIPT_DIR/vendor" ]; then
     echo "[INSTALL] Copying vendor dependencies to $ZEMTIK_HOME/vendor/..."
     mkdir -p "$ZEMTIK_HOME/vendor"
@@ -181,8 +171,8 @@ echo ""
 echo "  Next steps:"
 echo "  1. Set OPENAI_API_KEY in your environment or ~/.zemtik/config.yaml"
 echo "  2. Edit ~/.zemtik/schema_config.json to configure your table sensitivities"
-echo "  3. Run: zemtik proxy   (for ZK proxy mode)"
+echo "  3. Run: zemtik proxy   (for proxy mode)"
 echo "  4. Run: zemtik mcp     (for Claude Desktop MCP integration)"
-echo "  5. Run: zemtik list    (to view ZK receipts)"
+echo "  5. Run: zemtik list    (to view receipts)"
 echo "  6. Run: zemtik list-mcp  (to view MCP audit records)"
 echo ""

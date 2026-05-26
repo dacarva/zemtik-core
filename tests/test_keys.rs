@@ -67,17 +67,15 @@ fn first_run_generates_key() {
 fn second_run_loads_same_key() {
     let dir = tempdir().unwrap();
 
-    let key1 = load_or_generate_key(dir.path()).unwrap();
-    let key2 = load_or_generate_key(dir.path()).unwrap();
+    let seed1 = load_or_generate_key(dir.path()).unwrap();
+    let seed2 = load_or_generate_key(dir.path()).unwrap();
 
-    assert_eq!(
-        key1.public().x.to_string(),
-        key2.public().x.to_string()
-    );
-    assert_eq!(
-        key1.public().y.to_string(),
-        key2.public().y.to_string()
-    );
+    // Same file → same 32-byte seed → same derived keypair
+    assert_eq!(seed1, seed2, "loading the same bank_sk twice must return the same seed");
+
+    let (_, vk1) = derive_manifest_signing_keypair(&seed1).unwrap();
+    let (_, vk2) = derive_manifest_signing_keypair(&seed2).unwrap();
+    assert_eq!(vk1.as_bytes(), vk2.as_bytes(), "same seed must derive the same verifying key");
 }
 
 #[test]

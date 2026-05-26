@@ -1,7 +1,8 @@
 [package]
 name = "zemtik"
-version = "0.24.0"
+version = "0.25.0"
 edition = "2021"
+license = "BUSL-1.1"
 # Main CLI is the default when multiple [[bin]] targets exist (e.g. intent-eval).
 default-run = "zemtik"
 
@@ -9,10 +10,6 @@ default-run = "zemtik"
 constant_time_eq = "0.3"
 zeroize = { version = "1", features = ["derive"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
-# Use the same poseidon-rs version as babyjubjub-rs to share the Fr type
-poseidon-rs = "0.0.8"
-ff_ce = "0.11"
-num-bigint = { version = "0.4", features = ["rand"] }
 num-traits = "0.2"
 reqwest = { version = "0.12", features = ["json", "stream", "blocking"] }
 futures-util = "0.3"
@@ -54,14 +51,6 @@ scopeguard = "1"
 thiserror = "1"
 pdf-extract = "0.7"
 quick-xml = "0.36"
-
-# aarch64-specific: babyjubjub-rs needs the "aarch64" feature on Apple Silicon
-# to avoid a ppv-lite86 blake-hash panic. x86_64 builds must NOT include it.
-[target.'cfg(target_arch = "aarch64")'.dependencies]
-babyjubjub-rs = { version = "0.0.11", features = ["aarch64"], default-features = false }
-
-[target.'cfg(not(target_arch = "aarch64"))'.dependencies]
-babyjubjub-rs = "0.0.11"
 
 [features]
 default = ["embed"]

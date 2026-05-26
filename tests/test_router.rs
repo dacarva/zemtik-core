@@ -46,27 +46,28 @@ fn aws_spend_routes_fast_lane() {
     assert!(matches!(decide_route(&intent("aws_spend"), &schema), Route::FastLane));
 }
 
+/// ZkSlowLane was removed in v0.25.0 — all tables now route to FastLane (Ed25519 attestation).
 #[test]
-fn payroll_routes_zk_slow_lane() {
+fn payroll_routes_fast_lane() {
     let schema = test_schema();
-    assert!(matches!(decide_route(&intent("payroll"), &schema), Route::ZkSlowLane));
+    assert!(matches!(decide_route(&intent("payroll"), &schema), Route::FastLane));
+}
+
+/// Unknown tables also route to FastLane in v0.25.0 (formerly ZkSlowLane as a secure default).
+#[test]
+fn unknown_table_routes_fast_lane() {
+    let schema = test_schema();
+    assert!(matches!(decide_route(&intent("unknown_table"), &schema), Route::FastLane));
 }
 
 #[test]
-fn unknown_table_fails_secure() {
+fn multi_table_all_route_fast_lane() {
     let schema = test_schema();
-    assert!(matches!(decide_route(&intent("unknown_table"), &schema), Route::ZkSlowLane));
-}
-
-#[test]
-fn multi_table_or_rule() {
-    let schema = test_schema();
-    // payroll is critical → ZkSlowLane even when combined with low-sensitivity table
+    // All tables → FastLane in v0.25.0 (ZkSlowLane removed)
     assert!(matches!(
         decide_route_multi(&["payroll", "aws_spend"], &schema),
-        Route::ZkSlowLane
+        Route::FastLane
     ));
-    // all low → FastLane
     assert!(matches!(
         decide_route_multi(&["aws_spend"], &schema),
         Route::FastLane

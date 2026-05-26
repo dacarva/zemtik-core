@@ -38,9 +38,10 @@ pub struct Receipt {
     /// SHA-256 of the JSON payload sent to the LLM (Rust-layer commitment).
     /// None for legacy rows (pre-v3) or CLI pipeline rows.
     pub outgoing_prompt_hash: Option<String>,
-    /// FastLane attestation payload version: None or 1 = pre-v0.7.0; 2 = descriptor-bound.
+    /// Attestation payload version. None or 1 = pre-v0.7.0; 2 = BabyJubJub descriptor-bound
+    /// (v0.7–v0.24, deprecated); 3 = Ed25519 (v0.25.0+).
     pub signing_version: Option<u8>,
-    /// Number of real (non-dummy padding) transactions in the ZK proof.
+    /// Number of real (non-padding) transactions included in this receipt.
     /// None for FastLane path or legacy rows (pre-v5).
     pub actual_row_count: Option<usize>,
     /// How the query rewriter resolved this intent. "deterministic" | "llm" | None.
@@ -296,7 +297,7 @@ pub fn insert_receipt(conn: &Connection, r: &Receipt) -> anyhow::Result<()> {
 }
 
 /// Update the evidence_json field on an existing receipt (used when the evidence pack
-/// is built after the initial receipt insert, e.g. ZK SlowLane path).
+/// is built after the initial receipt insert).
 pub fn update_evidence_json(conn: &Connection, receipt_id: &str, json: &str) -> anyhow::Result<()> {
     conn.execute(
         "UPDATE receipts SET evidence_json = ?1 WHERE receipt_id = ?2",
