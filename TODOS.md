@@ -11,12 +11,7 @@ These 6 items were NOT DONE in the v0.25.0 plan and deferred to a follow-up PR.
 - **Effort:** XS (CC: ~5min)
 - **Priority:** P1 — ships in v0.25.1
 
-### P1 — Dockerfile: remove stale ZK tool references
-- **What:** `Dockerfile` still has `INSTALL_ZK_TOOLS` ARG, nargo/bb install comment blocks, and SRS cache layer references.
-- **Why:** Docker build users see misleading layers. `INSTALL_ZK_TOOLS=true` would silently fail now (tools removed in v0.25.0).
-- **Fix:** Remove `INSTALL_ZK_TOOLS` ARG, nargo/bb install RUN blocks, and SRS cache COPY/ENV lines from Dockerfile.
-- **Effort:** XS (CC: ~5min)
-- **Priority:** P1 — ships in v0.25.1
+### ~~P1 — Dockerfile: remove stale ZK tool references~~ DONE in feat/license-update (2026-05-26)
 
 ### P1 — NOTICE: add explicit MIT→BUSL version boundary statement
 - **What:** `NOTICE` file exists and references BUSL-1.1 but does not explicitly state: "The MIT License applies to versions 0.1 through 0.24.0 only. Starting with version 0.25.0, zemtik-core is licensed under the Business Source License 1.1."
