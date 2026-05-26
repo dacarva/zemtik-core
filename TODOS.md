@@ -20,7 +20,7 @@ These 6 items were NOT DONE in the v0.25.0 plan and deferred to a follow-up PR.
 
 ### ~~P3 — GitHub Release v0.25.0: "v0.25.0 — BSL 1.1 + ZK SlowLane Deprecation"~~ DONE in chore/delete-vendor-eddsa (2026-05-26)
 
-### P2 — Test: evidence_version serde backward compat (missing field → 2)
+### ~~P2 — Test: evidence_version serde backward compat (missing field → 2)~~ DONE in chore/delete-vendor-eddsa (2026-05-26)
 - **What:** Add a unit test to `tests/test_evidence.rs` that deserializes an `EvidencePack` JSON object **without** the `evidence_version` field and asserts the deserialized value equals `2` (the serde default).
 - **Why:** The `default_evidence_version()` function's behavior is critical for reading legacy DB receipts. No test currently exercises the "missing field deserializes as 2" path.
 - **Effort:** XS (CC: ~5min)
@@ -459,7 +459,7 @@ Added from `/plan-devex-review` of fix/general-queries.
   RAII `RunDirGuard` (Drop impl) cleans up on all exit paths in both `main.rs` and `proxy.rs`.
 
 ### ~~Installation-specific signing key (replace hardcoded BANK_SK_SEED)~~ ✓ DONE (feat/distribution-improvement, 2026-03-27)
-- `keys::load_or_generate_key` generates a random 32-byte BabyJubJub private key on first run,
+- `keys::load_or_generate_key` generates a random 32-byte Ed25519 seed on first run (BabyJubJub pre-v0.25.0),
   written to `~/.zemtik/keys/bank_sk` with mode `0600`. Public key fingerprint logged at startup.
 
 ---
