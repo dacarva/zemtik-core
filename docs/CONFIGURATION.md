@@ -13,7 +13,7 @@ Zemtik resolves configuration in this order, with later sources overriding earli
 1. Hardcoded defaults (paths under `~/.zemtik/`)
 2. YAML file (`~/.zemtik/config.yaml`)
 3. Environment variables (`ZEMTIK_*` prefix and others below)
-4. CLI flags (`--port`, `--circuit-dir`)
+4. CLI flags (`--port`)
 
 You can mix layers freely. Most deployments use only `.env` + `schema_config.json`.
 
@@ -22,7 +22,7 @@ flowchart LR
     D["Hardcoded defaults\n~/.zemtik/ paths"]
     Y["~/.zemtik/config.yaml"]
     E["Environment variables\nZEMTIK_* · OPENAI_API_KEY\nDB_BACKEND · SUPABASE_*"]
-    C["CLI flags\n--port · --circuit-dir"]
+    C["CLI flags\n--port"]
 
     D -->|overridden by| Y
     Y -->|overridden by| E
@@ -209,7 +209,7 @@ Use the `X-Zemtik-Meta` response header for streaming responses.
 
 **Response headers (v0.11.0+, all lanes):**
 `X-Zemtik-Engine: <lane>` is now present on every response from the proxy,
-including FastLane, ZK SlowLane, and GeneralLane. Cross-origin clients must
+including FastLane and GeneralLane (ZK SlowLane removed in v0.25.0). Cross-origin clients must
 list it in their CORS allow/expose configuration. Same applies to `X-Zemtik-Meta`.
 
 ---
@@ -352,8 +352,8 @@ Sidecar-detected types (`PERSON`, `ORG`, `LOCATION`) require the Python sidecar 
 
 | Variable | Default | Values | Description |
 |----------|---------|--------|-------------|
-| `ZEMTIK_VERIFY_TIMEOUT_SECS` | `120` | positive integer | Seconds the proxy waits for `bb verify` before returning HTTP 504. On timeout, the `bb` child process is killed and reaped (v0.6.0+). |
-| `ZEMTIK_SKIP_CIRCUIT_VALIDATION` | `0` | `0`, `1`, `true` | When `1` or `true`, skips the startup check that verifies `nargo` and `bb` are on `PATH` and the circuit directory is present. Required in Docker (where ZK tools are not installed) and in integration tests. FastLane queries continue to work; ZK SlowLane queries will fail at proof time if tools are missing. |
+| `ZEMTIK_VERIFY_TIMEOUT_SECS` | `120` | positive integer | Seconds the proxy waits for `bb verify` before returning HTTP 504. On timeout, the `bb` child process is killed and reaped (v0.6.0+). **(no-op since v0.25.0 — ZK SlowLane removed)** |
+| `ZEMTIK_SKIP_CIRCUIT_VALIDATION` | `0` | `0`, `1`, `true` | When `1` or `true`, skips the startup check that verifies `nargo` and `bb` are on `PATH` and the circuit directory is present. Required in Docker (where ZK tools are not installed) and in integration tests. **(no-op since v0.25.0 — ZK SlowLane removed)** |
 
 ### Runtime paths
 
@@ -362,8 +362,8 @@ Zemtik uses `~/.zemtik/` as its state directory. These variables override indivi
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `ZEMTIK_CIRCUIT_DIR` | `~/.zemtik/circuit/` | Directory containing the compiled Noir circuit artifacts. |
-| `ZEMTIK_RUNS_DIR` | `~/.zemtik/runs/` | Working directory for nargo/bb subprocess artifacts. |
-| `ZEMTIK_KEYS_DIR` | `~/.zemtik/keys/` | Directory for the BabyJubJub private key (`bank_sk`). |
+| `ZEMTIK_RUNS_DIR` | `~/.zemtik/runs/` | Working directory for nargo/bb subprocess artifacts. **(unused since v0.25.0)** |
+| `ZEMTIK_KEYS_DIR` | `~/.zemtik/keys/` | Directory for the Ed25519 signing key (`bank_sk`). |
 | `ZEMTIK_RECEIPTS_DIR` | `~/.zemtik/receipts/` | Directory for proof bundle ZIP files. |
 | `ZEMTIK_DB_PATH` | `~/.zemtik/zemtik.db` | Path to the SQLite transaction database (used by SQLite backend). |
 | `ZEMTIK_RECEIPTS_DB_PATH` | `~/.zemtik/receipts.db` | Path to the SQLite receipts ledger. |
@@ -375,7 +375,7 @@ Zemtik uses `~/.zemtik/` as its state directory. These variables override indivi
 | Flag | Description |
 |------|-------------|
 | `--port <PORT>` | Port for proxy mode. Default: `4000`. |
-| `--circuit-dir <PATH>` | Override `ZEMTIK_CIRCUIT_DIR` for this run. |
+| `--circuit-dir <PATH>` | Override `ZEMTIK_CIRCUIT_DIR` for this run. **(removed in v0.25.0)** |
 
 ---
 
@@ -407,8 +407,8 @@ Required for proxy mode. Zemtik loads this file from `~/.zemtik/schema_config.js
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `sensitivity` | string | Yes | `"low"` routes to FastLane. `"critical"` routes to ZK SlowLane. Any other value is treated as `"critical"`. |
-| `agg_fn` | string | No | Aggregation function. Default: `"SUM"`. Valid values: `"SUM"`, `"COUNT"`, `"AVG"` (uppercase, case-sensitive). SUM and COUNT route to ZK SlowLane for critical tables; AVG uses a composite ZK proof (SUM + COUNT proofs + BabyJubJub attestation). AVG is not supported on FastLane (low sensitivity) tables. |
+| `sensitivity` | string | Yes | `"low"` routes to FastLane. `"critical"` routes to FastLane (ZK SlowLane removed in v0.25.0). Any other value is treated as `"critical"`. |
+| `agg_fn` | string | No | Aggregation function. Default: `"SUM"`. Valid values: `"SUM"`, `"COUNT"` (uppercase, case-sensitive). `"AVG"` removed in v0.25.0. |
 | `value_column` | string | No | Column to aggregate. Default: `"amount"`. For COUNT, use a non-nullable column (primary key recommended). |
 | `timestamp_column` | string | No | Column for time range filtering. Default: `"timestamp"`. **Must store time as UNIX epoch seconds (integer).** For PostgreSQL `timestamp`/`timestamptz` columns, add a generated column: `ALTER TABLE t ADD COLUMN ts_epoch BIGINT GENERATED ALWAYS AS (EXTRACT(EPOCH FROM created_at)::BIGINT) STORED;` then set `"timestamp_column": "ts_epoch"`. |
 | `category_column` | string | No | Column for category filtering within the table. `null` = aggregate entire table. |
@@ -476,8 +476,8 @@ The routing decision is made per-request based on the intent result and `schema_
 | Condition | Route |
 |-----------|-------|
 | `sensitivity = "low"` | FastLane |
-| `sensitivity = "critical"` | ZK SlowLane |
-| Table not found in `schema_config.json` | ZK SlowLane (fail-secure) |
+| `sensitivity = "critical"` | FastLane (was ZK SlowLane pre-v0.25.0) |
+| Table not found in `schema_config.json` | FastLane (was ZK SlowLane pre-v0.25.0; fail-secure) |
 | Intent extraction fails (`NoTableIdentified`) | HTTP 400 (or rewriter fires if enabled) |
 | Time range ambiguous (`TimeRangeAmbiguous`) | HTTP 400 (or rewriter fires if enabled) |
 | Confidence below `ZEMTIK_INTENT_THRESHOLD` | HTTP 400 (or rewriter fires if enabled) |
@@ -492,9 +492,9 @@ Every proxy response includes an `evidence` object at the top level of the Chat 
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `engine` | string | `"FastLane"` or `"ZkSlowLane"` |
-| `attestation_hash` | string | Hex-encoded BabyJubJub attestation (FastLane only) |
-| `proof_hash` | string | SHA-256 of the UltraHonk proof (ZK SlowLane only) |
+| `engine` | string | `"FastLane"` |
+| `attestation_hash` | string | Hex-encoded Ed25519 attestation |
+| `proof_hash` | string | SHA-256 of the UltraHonk proof (always null since v0.25.0 — ZK SlowLane removed) |
 | `schema_config_hash` | string | SHA-256 of the `schema_config.json` used for this request |
 | `aggregate` | number | The verified aggregate value sent to the LLM |
 | `row_count` | number | Number of transactions processed |
@@ -516,9 +516,9 @@ CREATE TABLE receipts (
     id                   TEXT PRIMARY KEY,       -- UUID v4
     request_hash         TEXT NOT NULL,          -- SHA-256 of the raw request body
     prompt_hash          TEXT NOT NULL,          -- SHA-256 of the extracted user prompt
-    engine_used          TEXT NOT NULL,          -- "FastLane" or "ZkSlowLane"
-    proof_hash           TEXT,                   -- NULL for FastLane
-    attestation_hash     TEXT,                   -- NULL for ZkSlowLane
+    engine_used          TEXT NOT NULL,          -- "FastLane"
+    proof_hash           TEXT,                   -- always NULL since v0.25.0 (ZK SlowLane removed)
+    attestation_hash     TEXT,                   -- Ed25519 attestation hex
     data_exfiltrated     INTEGER NOT NULL DEFAULT 0,
     intent_confidence    REAL,                   -- NULL for regex backend
     outgoing_prompt_hash TEXT,                   -- NULL when fully_verifiable=false (added v3)
@@ -547,8 +547,8 @@ CREATE TABLE IF NOT EXISTS mcp_audit (
     output_hash     TEXT NOT NULL,           -- SHA-256 of JSON-serialized tool result
     preview_input   TEXT,                    -- first 500 chars of input (null if disabled)
     preview_output  TEXT,                    -- first 500 chars of output (null if disabled)
-    attestation_sig TEXT NOT NULL,           -- BabyJubJub EdDSA: "pubkey_hex:sig_hex"
-    public_key_hex  TEXT NOT NULL,           -- BabyJubJub public key
+    attestation_sig TEXT NOT NULL,           -- Ed25519: "pubkey_hex:sig_hex"
+    public_key_hex  TEXT NOT NULL,           -- Ed25519 public key
     duration_ms     INTEGER NOT NULL,        -- FORK 1 execution time
     mode            TEXT NOT NULL,           -- "tunnel" or "governed"
     file_format     TEXT                     -- "pdf"/"docx"/"text" for zemtik_read_file; NULL otherwise
@@ -624,9 +624,9 @@ The regex backend uses keyword and substring matching against table keys and ali
 ├── tunnel_audit.db       # Tunnel mode audit log (created when ZEMTIK_MODE=tunnel)
 ├── mcp_audit.db          # MCP attestation audit log (created on first zemtik mcp or mcp-serve start)
 ├── keys/
-│   └── bank_sk           # BabyJubJub private key (mode 0600)
+│   └── bank_sk           # Ed25519 signing key seed (mode 0600)
 ├── circuit/              # Compiled Noir artifacts (Prover.toml, bytecode)
-├── runs/                 # nargo/bb subprocess working files
+├── runs/                 # nargo/bb subprocess working files (unused since v0.25.0)
 ├── receipts/             # Proof bundle ZIP files
 └── models/               # ONNX model cache (embed backend)
 ```

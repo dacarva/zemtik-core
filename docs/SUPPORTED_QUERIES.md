@@ -80,11 +80,11 @@ The proxy silently processes only the highest-confidence match. No note is added
 
 Three aggregation functions are supported. Each routes differently based on `sensitivity`.
 
-| Aggregation | FastLane (low) | ZK SlowLane (critical) | Notes |
-|-------------|---------------|----------------------|-------|
+| Aggregation | FastLane (low) | FastLane (critical) | Notes |
+|-------------|---------------|---------------------|-------|
 | SUM | Yes | Yes | Sums a numeric column |
-| COUNT | Yes | Yes | Counts matching rows (non-null `value_column`; use a PK or non-nullable column for ZK path) |
-| AVG | No | Yes — composite | Two sequential ZK proofs (SUM + COUNT) + BabyJubJub attestation for division. Response includes `sum_proof_hash`, `count_proof_hash`, and `avg_evidence_model: "zk_composite+attestation"`. Latency: ~40-120s. |
+| COUNT | Yes | Yes | Counts matching rows (non-null `value_column`; use a PK or non-nullable column) |
+| AVG | No | Not supported (removed in v0.25.0) | Was composite ZK proof pre-v0.25.0 |
 | MIN / MAX | No | No (Phase 2) | |
 | Percentiles | No | No | |
 
@@ -115,9 +115,9 @@ Time expressions that do not match any recognized pattern cause `TimeRangeAmbigu
 
 | Sensitivity | Engine | Proof type | Typical latency |
 |-------------|--------|-----------|-----------------|
-| `low` | FastLane | BabyJubJub attestation | < 50ms |
-| `critical` | ZK SlowLane | UltraHonk proof | ~17–20s |
-| Unknown table | ZK SlowLane | UltraHonk proof | ~17–20s |
+| `low` | FastLane | Ed25519 attestation | < 50ms |
+| `critical` | FastLane | Ed25519 attestation (ZK SlowLane removed in v0.25.0) | ~50ms |
+| Unknown table | FastLane | Ed25519 attestation (was ZK SlowLane pre-v0.25.0; fail-secure) | ~50ms |
 
 The routing decision and confidence score are included in every response's `evidence` object and stored in `receipts.db`.
 
@@ -131,8 +131,8 @@ The routing decision and confidence score are included in every response's `evid
 | No messages in request body | 400 | `"no messages in request body"` |
 | Empty prompt | 400 | `"empty prompt"` |
 | Table key is empty, non-ASCII, or >93 bytes | 500 | `"cannot hash table key '...' (key must be ≤93 bytes after lowercasing)"` |
-| `bb verify` fails | 500 | `"proof verification failed"` |
-| More than 500 matching rows (ZK path) | 422 | `"Too many matching rows (N=...). ZK SlowLane supports up to 500 transactions per query. Narrow the time range or set sensitivity to 'low' to use FastLane instead."` |
+| `bb verify` fails | 500 | `"proof verification failed"` **(N/A — ZK removed in v0.25.0)** |
+| More than 500 matching rows (ZK path) | 422 | `"Too many matching rows (N=...). ZK SlowLane supports up to 500 transactions per query. Narrow the time range or set sensitivity to 'low' to use FastLane instead."` **(historical — ZK path removed in v0.25.0)** |
 | COUNT table with nullable `value_column` (ZK path) | Runtime 422 | Circuit counts all padded rows that match time/category filters regardless of null semantics — use a primary key or NOT NULL column for `value_column` to avoid incorrect counts |
 | AVG query with no matching rows (COUNT=0) | 422 | `"AVG: no matching transactions in the queried time period. The COUNT step returned 0. Check that the time range and table key match existing data."` |
 | Unrecognized `agg_fn` value in schema_config.json | Exit 1 | serde parse error — valid values are `"SUM"`, `"COUNT"`, `"AVG"` (case-sensitive, uppercase) |
@@ -144,7 +144,7 @@ The routing decision and confidence score are included in every response's `evid
 
 **What happens if my table isn't listed in `schema_config.json`?**
 
-The query is routed to ZK SlowLane as a fail-secure fallback. Any table key that is valid ASCII and ≤93 bytes can be processed by the ZK slow lane — the circuit uses Poseidon BN254 hashing of the table name, so no hardcoded category mapping is needed. Add the table to `schema_config.json` to ensure correct routing and sensitivity classification.
+The query is routed to FastLane as a fail-secure fallback (was ZK SlowLane pre-v0.25.0). Any table key that is valid ASCII and ≤93 bytes can be processed. Add the table to `schema_config.json` to ensure correct routing and sensitivity classification.
 
 **What if no table is identified?**
 
@@ -154,28 +154,28 @@ The request is rejected with HTTP 400. Check that the prompt references a table 
 
 Edit `~/.zemtik/schema_config.json` and restart the proxy. See [How to Add a Table](HOW_TO_ADD_TABLE.md).
 
-**Why is my low-sensitivity table going to ZK SlowLane?**
+**Why is my low-sensitivity table not being matched?**
 
-The intent confidence score is below the threshold (`ZEMTIK_INTENT_THRESHOLD`, default 0.65). Add more `example_prompts` to the table entry and restart. See [Intent Engine](INTENT_ENGINE.md) for details.
+The intent confidence score is below the threshold (`ZEMTIK_INTENT_THRESHOLD`, default 0.65). All routes use FastLane since v0.25.0 — ZK SlowLane no longer exists. Add more `example_prompts` to the table entry and restart. See [Intent Engine](INTENT_ENGINE.md) for details.
 
 **How do I see what route a query took?**
 
 Check the `evidence.engine` field in the response JSON, or run `cargo run -- list` to view recent receipts with their routing decisions.
 
-**What is the difference between FastLane attestation and a ZK proof?**
+**What is FastLane attestation?**
 
-Both paths guarantee that **zero raw rows are sent to OpenAI**. The difference is in the strength of the correctness guarantee:
+All routes use FastLane since v0.25.0 (ZK SlowLane removed). FastLane guarantees that **zero raw rows are sent to OpenAI**.
 
-| | FastLane (`attestation_hash`) | ZK SlowLane (`proof_hash`) |
-|---|---|---|
-| What is produced | BabyJubJub EdDSA signature over `(aggregate, query_descriptor)` | UltraHonk ZK proof over the Noir circuit |
-| Circuit constraint | None — the prover is not bound by a circuit | Yes — `assert(eddsa_verify(...))` + aggregate computation; a wrong aggregate has no valid witness |
-| Malicious operator | Could sign an arbitrary value with the key | Cannot produce a valid proof for a wrong aggregate without breaking the signature assumption |
-| Offline verification | Not possible with `bb verify` | `cargo run -- verify <bundle.zip>` replays `bb verify` |
-| Latency | < 50ms | ~17–20s on CPU |
-| Use case | Non-sensitive aggregates (e.g., public revenue totals) | Sensitive aggregates where correctness must be cryptographically proven |
+| | FastLane (`attestation_hash`) |
+|---|---|
+| What is produced | Ed25519 signature (RFC 8032) over `(aggregate, query_descriptor)` |
+| Circuit constraint | None — the prover is not bound by a circuit |
+| Malicious operator | Could sign an arbitrary value with the key |
+| Offline verification | Not possible with `bb verify` (ZK removed in v0.25.0) |
+| Latency | < 50ms |
+| Use case | All aggregates — both non-sensitive and sensitive |
 
-In short: FastLane is fast and private; ZK SlowLane is fast, private, *and* verifiably correct. The right choice depends on whether the aggregate itself is sensitive and whether you need a proof that survives external audit.
+Note: ZK SlowLane (`proof_hash`, UltraHonk proofs, `bb verify`, BabyJubJub EdDSA) was removed in v0.25.0. `signing_version` is now 3.
 
 
 ---

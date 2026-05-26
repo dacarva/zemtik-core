@@ -4,7 +4,7 @@
 **Audience:** Bank CISOs, enterprise security architects, and technical evaluators  
 **Goal:** Understand how Zemtik guarantees zero raw data exfiltration to external AI systems  
 
-**Scope note:** This document is aligned with **v0.24.0** (see `CHANGELOG.md`). The ZK slow-lane cryptography is unchanged in spirit from earlier releases.
+**Scope note:** This document is aligned with **v0.25.0** (see `CHANGELOG.md`). The ZK SlowLane was removed in v0.25.0; all routes now use FastLane. FastLane signing migrated from BabyJubJub to Ed25519 (RFC 8032) in v0.25.0.
 
 - **v0.24.0 (breaking):** `receipt_mode.rs` deleted; `ZemtikMode::Receipt` removed; `ZEMTIK_MODE=receipt` → startup error with migration guide; `session_receipts_db_path` config field removed; `zemtik receipt show`/`receipt setup`/`status` CLI commands retired; new CLI: `zemtik receipt verify <session_id>`, `zemtik receipt list [--limit N]`; receipt recording always-on in standard proxy (all lanes wire `record_leaf` after response assembly)
 - **v0.23.0:** Session Merkle receipts Phases 1–3: `src/merkle.rs` (RFC6962 leaf + root), `src/proxy/session.rs` (`SessionStore`, `record_leaf`, `close_and_sign`, `handle_receipt_status`, `handle_receipt_latest`); receipts DB v11 migration (`session_receipts` + `session_leaves` tables); `GET /receipt/status`, `GET /receipt/latest` routes on standard proxy; Ed25519 HKDF-derived signing key; idle timeout 30 min + max age 4h
@@ -41,36 +41,32 @@ Zemtik takes a different approach: **compute the answer locally, prove the compu
 
 What reaches the model is a deliberately small JSON summary: at minimum the aggregate metric, the category or table label, and a provenance tag (`ZEMTIK_VALID_ZK_PROOF` on the ZK path, `ZEMTIK_FAST_LANE_ATTESTATION` on FastLane). The proxy **merges a top-level `evidence` object** into the Chat Completions JSON returned to the client (serialized `EvidencePack` plus `engine` and `intent` summaries for tooling). The substituted user message to OpenAI still carries the same aggregate payload as before. None of these structures contain row-level ledger fields.
 
-The mathematical mechanism for the **ZK slow lane** is described below. The **FastLane** path uses the same BabyJubJub EdDSA signing machinery over commitments, but skips full UltraHonk proof generation; it is gated to non-critical tables by policy in `schema_config.json`.
+The **FastLane** path signs results with Ed25519 (RFC 8032) over a SHA-256 commitment of the query descriptor and aggregate. It is gated to non-critical tables by policy in `schema_config.json`. The ZK SlowLane was removed in v0.25.0 — all routes now use FastLane.
 
 ---
 
-## Architecture Overview (ZK Slow Lane)
+## Architecture Overview (FastLane — v0.25.0+)
 
-The diagram below is the trust boundary for **critical** queries: batches of signed transactions stay inside the perimeter until reduced to a single verified sum.
+> **Note:** ZK SlowLane removed in v0.25.0. All routes use FastLane. Diagram below reflects current architecture.
+
+The diagram below is the trust boundary for all queries (v0.25.0+): aggregates are computed locally and attested with Ed25519 before being forwarded.
 
 ```mermaid
 flowchart LR
     subgraph perimeter["Bank Perimeter"]
         DB["Transaction DB\n(SQLite or Supabase)"]
-        KMS["Bank KMS\nBabyJubJub EdDSA\nPoseidon hash tree"]
-        subgraph circuit["Noir ZK Circuit  (src/prover.rs)"]
-            direction TB
-            C1["1. assert eddsa_verify\n(bank_pub_key, sig, batch_hash)"]
-            C2["2. Masked accumulation\nSUM/COUNT WHERE category\nAND timestamp IN range"]
-            C1 --> C2
-        end
-        DB -->|"raw rows\n(private witnesses)"| circuit
-        DB -->|"batch sign"| KMS
-        KMS -->|"EdDSA signature\nper batch"| circuit
+        KMS["Bank KMS\nEd25519 (RFC 8032)\ned25519_dalek"]
+        FastLane["DB aggregate\nSUM or COUNT\nAttestation: SHA-256 payload\n→ Ed25519 sign"]
+        DB -->|"aggregate + row_count only"| FastLane
+        FastLane --> KMS
     end
 
-    circuit -->|"single aggregate Field\ne.g. $158,100"| OpenAI
+    FastLane -->|"aggregate + attestation_hash\ndata_exfiltrated: 0"| OpenAI
 
     OpenAI["OpenAI API\nChat Completions\n{ category, total, data_provenance }"]
 
     style perimeter fill:#f0f4ff,stroke:#4a6fa5,stroke-width:2px
-    style circuit fill:#e8f0e8,stroke:#3a7a3a,stroke-width:1px
+    style FastLane fill:#e8f0e8,stroke:#3a7a3a,stroke-width:1px
 ```
 
 ---
@@ -79,9 +75,9 @@ flowchart LR
 
 | Mode | Command | Role |
 |------|---------|------|
-| CLI pipeline | `cargo run` (default) | One-shot demo: seed 500 txs → batch sign → `nargo execute` → optional UltraHonk proof → OpenAI |
-| Proxy | `cargo run -- proxy` | Axum server (default `:4000`): intercepts `POST /v1/chat/completions`, runs intent → router → FastLane or ZK slow lane; receipt recording always-on |
-| Verify | `cargo run -- verify <bundle.zip>` | Offline `bb verify` on a portable proof bundle |
+| CLI pipeline | `cargo run` (default) | One-shot demo: seed 500 txs → batch sign → FastLane attestation → OpenAI |
+| Proxy | `cargo run -- proxy` | Axum server (default `:4000`): intercepts `POST /v1/chat/completions`, runs intent → router → FastLane; receipt recording always-on |
+| Verify | `cargo run -- verify <bundle.zip>` | Offline bundle verification (ZK bundles from pre-v0.25.0; removed `bb verify` in v0.25.0) |
 | List | `cargo run -- list` | Prints recent rows from `~/.zemtik/receipts.db` (includes `intent_confidence` where present) |
 | List-tunnel | `cargo run -- list-tunnel` | Prints recent tunnel audit records from `~/.zemtik/tunnel_audit.db` |
 | Tunnel proxy | `ZEMTIK_MODE=tunnel cargo run -- proxy` | Transparent passthrough proxy: FORK 1 forwards all traffic unmodified; FORK 2 runs ZK verification in background and logs `TunnelAuditRecord` |
@@ -91,7 +87,7 @@ flowchart LR
 | Receipt list | `zemtik receipt list [--limit N]` | Prints table of closed sessions from `receipts.db` |
 | Receipt verify | `zemtik receipt verify <session_id>` | Validates provider counts, leaf hashes, Merkle root, and Ed25519 signature; exits 0 (VERIFIED) or 1 (ERROR) |
 
-External toolchain on PATH: **Noir** `nargo` (1.0.0-beta.19), **Barretenberg** `bb` (v4.x / UltraHonk; project docs use `v4.0.0-nightly`).
+External toolchain on PATH: **Noir** `nargo` and **Barretenberg** `bb` removed in v0.25.0. No external ZK tools required.
 
 ---
 
@@ -122,23 +118,15 @@ flowchart TD
     end
 
     Router -->|"low"| FastLane
-    Router -->|"critical or unknown\n(fail-secure)"| ZKSlow
+    Router -->|"critical or unknown\n(fail-secure → FastLane; ZK SlowLane removed v0.25.0)"| FastLane
 
     subgraph fl["FastLane  (src/engine_fast.rs)"]
         FastLane["DB aggregate\nSUM or COUNT\n(SQLite or Supabase)"]
-        Attest["BabyJubJub attestation\nattestation_hash"]
+        Attest["Ed25519 attestation\n(RFC 8032, ed25519_dalek)\nattestation_hash"]
         FastLane --> Attest
     end
 
-    subgraph zk["ZK SlowLane  (src/prover.rs)"]
-        ZKSlow["Fetch 500 rows\n(private witnesses)"]
-        Sign["Batch sign\nEdDSA × 10 batches"]
-        Prove["nargo execute\n+ bb prove\n+ bb verify"]
-        ZKSlow --> Sign --> Prove
-    end
-
     Attest -->|"aggregate + attestation_hash\ndata_exfiltrated: 0"| OpenAI
-    Prove -->|"aggregate + proof_hash\ndata_exfiltrated: 0"| OpenAI
     OpenAI["OpenAI API\ngpt-5.4-nano"]
 ```
 
@@ -157,29 +145,29 @@ flowchart TD
 | `intent.rs` | `IntentBackend` trait, `RegexBackend`, dispatch to embed backend |
 | `intent_embed.rs` | `EmbeddingBackend`, schema index, cosine match |
 | `time_parser.rs` | `DeterministicTimeParser` (quarters, FY, months, relative, YTD, etc.) |
-| `router.rs` | `FastLane` vs `ZkSlowLane` from table sensitivity |
-| `engine_fast.rs` | FastLane: generic `aggregate_table()` (SUM or COUNT) → `attest_fast_lane()` (`signing_version: 2`) |
+| `router.rs` | Routing decision from table sensitivity → `Route::FastLane` (ZK SlowLane removed v0.25.0) |
+| `engine_fast.rs` | FastLane: generic `aggregate_table()` (SUM or COUNT) → `attest_fast_lane()` (`signing_version: 3`, Ed25519 RFC 8032) |
 | `evidence.rs` | `EvidencePack` for both engines |
 | `db.rs` | SQLite / Supabase, seeding, signing, `aggregate_table()` / `query_aggregate_table()` (generic SUM/COUNT; `sum_by_category` deprecated v0.7.0), category codes for circuit |
 | `merkle.rs` | RFC6962 Merkle tree: `session_leaf(req_hash, resp_hash) = SHA-256(0x00 \|\| req_hash \|\| resp_hash)`; `merkle_root()` (binary tree, last-leaf duplication for odd counts); `proxy_merkle_leaf()` for hashing raw request bytes |
 | `proxy/session.rs` | `Session` struct (`leaves: Vec<[u8;32]>`, `anthropic_count`, `openai_count`); `SessionStore: Arc<TokioMutex<HashMap<String, Arc<TokioMutex<Session>>>>>` keyed by API key (`__global__` for unauthenticated); `record_leaf()`, `close_and_sign()`; idle timeout 30 min + max age 4h; `handle_receipt_status` (`GET /receipt/status`), `handle_receipt_latest` (`GET /receipt/latest`); `get_session_receipt_by_id`, `get_session_leaves`, `list_session_receipts`; exposed via `pub mod session_cli` in `lib.rs` |
-| `prover.rs` | `nargo` / `bb` subprocess pipeline |
+| `prover.rs` | `nargo` / `bb` subprocess pipeline (removed in v0.25.0) |
 | `verify.rs` / `bundle.rs` | Bundle ZIP + offline verification |
 | `openai.rs` | Chat Completions client |
 | `config.rs` | Layered config + schema load |
 | `receipts.rs` | SQLite receipts ledger (CRUD + migrations: v11 adds `session_receipts` + `session_leaves` tables; v9 adds `evidence_json TEXT`; v8 `manifest_key_id`; v7 idx; v6 rewrite fields; v5 `actual_row_count`; v3 `outgoing_prompt_hash`; v2 `engine_used`, `proof_hash`, `data_exfiltrated`, `intent_confidence`); `count_receipts()` and `update_evidence_json()` added in v0.13.4 |
-| `keys.rs` | BabyJubJub key at `~/.zemtik/keys/bank_sk` (0600); Ed25519 signing key derived via HKDF from `bank_sk` for session receipts |
+| `keys.rs` | Ed25519 key at `~/.zemtik/keys/bank_sk` (0600, via ed25519_dalek); used for both FastLane attestation (v0.25.0+, signing_version 3) and session receipts (HKDF-derived). BabyJubJub removed in v0.25.0. |
 | `types.rs` | `IntentResult`, `Route`, `EngineResult`, `EvidencePack`, `ZemtikErrorCode`, `TunnelMatchStatus`, … |
 | `audit.rs` | JSON audit records under `audit/` |
-| `startup.rs` | Startup schema validation: Postgres column/row checks per table, ZK tools detection, `example_prompts` warnings, JSONL event log |
-| `tunnel.rs` | Tunnel mode: FORK 1 (transparent forward, streaming), FORK 2 (background ZK verification), `TunnelAuditRecord` persistence, diff computation |
+| `startup.rs` | Startup schema validation: Postgres column/row checks per table, `example_prompts` warnings, JSONL event log (ZK tools detection removed v0.25.0) |
+| `tunnel.rs` | Tunnel mode: FORK 1 (transparent forward, streaming), FORK 2 (background FastLane verification), `TunnelAuditRecord` persistence, diff computation |
 | `mcp_proxy.rs` | MCP attestation proxy: `run_mcp_stdio`, `run_mcp_serve`, `run_dry_run`; wraps every MCP tool call with ZK-backed attestation; `McpAuditRecord` persistence in `mcp_audit.db`; `list_mcp_audit_records`; SSRF guard (`ssrf_block_reason`, `ssrf_dns_guard`, `is_private_or_loopback`) |
 | `mcp_auth.rs` | MCP bearer key validation for `/mcp/audit` and `/mcp/summary`; hard startup error if `ZEMTIK_MCP_API_KEY` unset in `mcp-serve` mode |
 | `mcp_tools.rs` | Built-in MCP tool definitions (`zemtik_fetch`, `zemtik_read_file`); dynamic tool registration via `mcp_tools.json` (`ZEMTIK_MCP_TOOLS_PATH`); path and domain allowlist enforcement |
 | `anonymizer.rs` | PII tokenization pipeline: `anonymize_conversation()` (gRPC sidecar + regex fallback), `VaultStore` (`HashMap<session_id, (Vault, Instant)>` + TTL eviction), `count_dropped_tokens()`, `SYSTEM_PROMPT_INJECT` constant, `AuditMeta` for `zemtik_meta.anonymizer` block |
 | `entity_hashes.rs` | `ENTITY_HASHES` const table mapping entity-type strings to 4-char hex codes; `type_hash()` — canonical hash used in `[[Z:xxxx:n]]` token format; must stay in sync with `sidecar/entity_hashes.py`. **Drift risk:** these two files are manually kept in sync. TODO: add a CI test (`test_entity_hashes_match_python`) that invokes the Python sidecar to compare its mapping against `ENTITY_HASHES` and fails CI on any mismatch. |
 
-Layered config order: defaults → `~/.zemtik/config.yaml` → env (`ZEMTIK_*`, `OPENAI_API_KEY`, `DB_BACKEND`, …) → CLI flags (`--port`, `--circuit-dir`).
+Layered config order: defaults → `~/.zemtik/config.yaml` → env (`ZEMTIK_*`, `OPENAI_API_KEY`, `DB_BACKEND`, …) → CLI flags (`--port`). (`--circuit-dir` removed in v0.25.0.)
 
 ---
 
@@ -199,15 +187,15 @@ Confidence flows into `EvidencePack.zemtik_confidence` and the `receipts` table 
 
 ### 3. Routing (`router.rs`)
 
-Each table declares sensitivity (e.g. `critical` vs `low`). **Critical** (and unknown tables, fail-secure) use the ZK slow lane. **Non-critical** tables use FastLane.
+Each table declares sensitivity (e.g. `critical` vs `low`). All tables use FastLane in v0.25.0+ (ZK SlowLane removed). Sensitivity field retained in `schema_config.json` for policy documentation.
 
 ### 4. FastLane (`engine_fast.rs`)
 
-FastLane is the sub-50ms execution path for tables with `"sensitivity": "low"`. It performs a direct database aggregate and attests the result with BabyJubJub EdDSA — **no Noir circuit is compiled, no UltraHonk proof is generated**.
+FastLane is the sub-50ms execution path for all tables (v0.25.0+; all `sensitivity` levels). It performs a direct database aggregate and attests the result with Ed25519 (RFC 8032, ed25519_dalek) — **no Noir circuit is compiled, no UltraHonk proof is generated**.
 
 **Aggregate query.** `aggregate_table()` (SQLite) or `query_aggregate_table()` (Supabase PostgREST) runs a single SQL aggregate. The exact query shape is controlled by `TableConfig` fields: `agg_fn` (SUM or COUNT), `value_column`, `timestamp_column`, `category_column`, and `skip_client_id_filter`. Individual transaction rows are never fetched — only the final `(aggregate, row_count)` pair leaves the DB layer.
 
-**Attestation — `attest_fast_lane()`.** Signs the aggregate using the same BabyJubJub key as the ZK path:
+**Attestation — `attest_fast_lane()`.** Signs the aggregate with Ed25519 (RFC 8032, ed25519_dalek, v0.25.0+):
 
 ```
 payload = SHA-256(
@@ -219,14 +207,13 @@ payload = SHA-256(
     agg_fn || metric_label ||
     effective_client_id_le
 )
-payload_bn254 = le_bytes_to_integer(payload) mod BN254_FIELD_ORDER
-(sig_r8_x, sig_r8_y, sig_s) = BabyJubJub EdDSA sign(bank_sk, payload_bn254)
-attestation_hash = SHA-256("{sig_r8_x}:{sig_r8_y}:{sig_s}")
+sig = Ed25519_sign(bank_sk, payload)   // ed25519_dalek; bank_sk is Ed25519 key
+attestation_hash = SHA-256(hex(sig))
 ```
 
-`signing_version: 2` (introduced in v0.7.0) identifies this descriptor-bound format, distinguishing it from the earlier v1 format (category-only attestation). The `attestation_hash` is included in the `EvidencePack`, but FastLane receipts do not persist it to `receipts.db`: the FastLane write path records `proof_hash: None` in `src/proxy.rs`. Only non-FastLane (v2 ZK) receipts persist the attestation/proof hash in `receipts.db`.
+`signing_version: 3` (introduced in v0.25.0) identifies Ed25519 signing. v2 (BabyJubJub, v0.7.0–v0.24.x) is retained in the DB for historical receipts. The `attestation_hash` is included in the `EvidencePack`, but FastLane receipts do not persist it to `receipts.db`: the FastLane write path records `proof_hash: None` in `src/proxy.rs`.
 
-**Trust model — important limitation.** The attestation binds the aggregate to the institution's signing key and the query descriptor, but there is no circuit constraint. A malicious operator with access to `bank_sk` could call `attest_fast_lane()` with an arbitrary aggregate value without ever querying the database. FastLane is appropriate only when (a) the aggregate is non-sensitive and (b) the institution controls the Zemtik process end-to-end. For sensitive tables, use `"sensitivity": "critical"` to force the ZK SlowLane path.
+**Trust model — important limitation.** The attestation binds the aggregate to the institution's signing key and the query descriptor, but there is no circuit constraint. A malicious operator with access to `bank_sk` could call `attest_fast_lane()` with an arbitrary aggregate value without ever querying the database. FastLane is appropriate when the institution controls the Zemtik process end-to-end. (ZK SlowLane removed in v0.25.0.)
 
 **Concurrency.** FastLane does not hold the global ZK `pipeline_lock`. Multiple FastLane requests can be served concurrently without contention.
 
@@ -257,11 +244,13 @@ The POC seeds **500** transactions (10 batches × 50) for `client_id = 123` acro
 
 ### 6. The Bank KMS Mock (`src/db.rs`, batch signing)
 
-Before use in the circuit, transaction batches are signed with **BabyJubJub EdDSA** and **Poseidon** commitments (same construction as the original POC). The commitment tree is documented in the Noir section below.
+Transaction batches are signed with **Ed25519** (RFC 8032, ed25519_dalek) in v0.25.0+. BabyJubJub EdDSA and Poseidon commitments were used through v0.24.x (ZK SlowLane path, now removed).
 
-### 7. The ZK Circuits (`circuit/`)
+### 7. The ZK Circuits (`circuit/`) — removed in v0.25.0
 
-Mini-circuit layout (v0.8.0). Three Noir packages:
+> **Removed in v0.25.0.** Noir circuits and Barretenberg (`bb`) toolchain no longer required. Section kept for historical reference (v0.8.0–v0.24.x).
+
+Mini-circuit layout (v0.8.0, historical). Three Noir packages:
 
 | Directory | Purpose |
 |-----------|---------|
@@ -277,22 +266,22 @@ Mini-circuit layout (v0.8.0). Three Noir packages:
 
 Per batch: reconstruct 4-level Poseidon tree → `eddsa_verify::<PoseidonHasher>` → branchless masked accumulation over the 50 rows.
 
-**AVG composite:** `proxy.rs` runs the SUM circuit then the COUNT circuit sequentially (under separate per-agg locks), then computes `avg = sum / count` in Rust and signs the triple `(sum, count, avg)` with BabyJubJub. The response carries a single `proof_hash` (built by `build_evidence_pack()` in `src/evidence.rs`) and sets `avg_evidence_model: "zk_composite+attestation"`.
+**AVG composite (historical, v0.8.0–v0.24.x):** `proxy.rs` ran the SUM circuit then COUNT circuit sequentially, computed `avg = sum / count` in Rust, and signed the triple with BabyJubJub. Removed in v0.25.0; AVG now runs via FastLane with Ed25519 attestation.
 
-### 8. The Noir Pipeline (`src/prover.rs`)
+### 8. The Noir Pipeline (`src/prover.rs`) — removed in v0.25.0
 
-| Command | Purpose |
+> **Removed in v0.25.0.** `nargo` and `bb` no longer on PATH. Section kept for historical reference.
+
+| Command (historical) | Purpose |
 |---------|---------|
 | `nargo compile` | ACIR bytecode |
 | `nargo execute` | Witness + full constraint satisfaction |
 | `bb prove` (UltraHonk) | ZK proof |
 | `bb verify` | Verifies proof + VK |
 
-`nargo execute` alone is a complete soundness check for the constraints; proof generation may be skipped or fail on CRS limits while execute still succeeds.
-
 ### 9. Receipts, Bundles, and Verify (`receipts.rs`, `bundle.rs`, `verify.rs`, `merkle.rs`, `proxy/session.rs`)
 
-ZK slow lane writes portable ZIP bundles under `~/.zemtik/receipts/` and rows in `receipts.db` (engine used, proof hash, prompt/request hashes, `intent_confidence` in v2, `outgoing_prompt_hash` in v3). Bundles at `bundle_version >= 2` include a `manifest.json` sidecar (SHA-256 of `public_inputs_readable.json`); `zemtik verify` enforces manifest presence for these bundles. **`cargo run -- verify`** replays `bb verify` on a bundle. The HTTP proxy also exposes a receipt viewer route for bundle ids (see `proxy.rs`).
+ZK SlowLane (removed in v0.25.0) wrote portable ZIP bundles under `~/.zemtik/receipts/` with `manifest.json` sidecars. **`cargo run -- verify`** replays offline bundle verification (pre-v0.25.0 bundles only; `bb` removed). FastLane (v0.25.0+) does not generate ZK bundles — attestation hash is stored in `receipts.db`. The HTTP proxy exposes a receipt viewer route for bundle ids (see `proxy.rs`).
 
 **Session Merkle receipts (v0.23+, always-on in standard proxy).** Every request through any proxy lane (FastLane, ZK, General, passthrough) automatically records a signed Merkle leaf into the active session. Sessions are keyed by API key (`__global__` for unauthenticated traffic). A session closes after 30 minutes of idle time or 4 hours of maximum age, at which point `close_and_sign()` computes the Merkle root and persists a `session_receipts` row to `receipts.db`.
 
@@ -371,11 +360,10 @@ Returns a JSON object with proxy status, version, and (v0.9.1+) the startup vali
 ```json
 {
   "status": "ok",
-  "version": "0.9.1",
+  "version": "0.25.0",
   "schema_validation": {
     "status": "ok",
     "skipped": false,
-    "zk_tools": { "nargo": true, "bb": true },
     "tables": [
       { "table_key": "aws_spend", "physical_table": "aws_spend", "status": "ok",   "row_count": 500, "warnings": [] },
       { "table_key": "payroll",   "physical_table": "payroll",   "status": "warn", "row_count": 0,   "warnings": ["table is empty"] }
@@ -389,6 +377,8 @@ Returns a JSON object with proxy status, version, and (v0.9.1+) the startup vali
   }
 }
 ```
+
+> **Note:** `schema_validation.zk_tools` block (`{ "nargo": true, "bb": true }`) removed in v0.25.0. No ZK tools are probed at startup.
 
 `schema_validation.skipped: true` when `ZEMTIK_SKIP_DB_VALIDATION=1` or the backend is SQLite.
 
@@ -409,7 +399,7 @@ The `/health` HTTP status code is not affected by sidecar state — it stays `20
 
 **Proxy FastLane** replaces the last user message with a summary that includes an **`evidence`** object: engine name, `attestation_hash`, `schema_config_hash`, aggregate, `actual_row_count`, `receipt_id`, `zemtik_confidence`, `outgoing_prompt_hash`, `evidence_version: 3`, `human_summary` (plain-language compliance narrative), `checks_performed` (ordered list of checks), and `data_exfiltrated: 0`.
 
-**Proxy ZK slow lane** injects the same compact summary into the last user message for the model, and adds the same top-level **`evidence`** object on the HTTP response as FastLane (ZK `proof_hash`, `engine_used`, `intent`, `outgoing_prompt_hash`, etc.). `outgoing_prompt_hash` is `None` when `fully_verifiable=false` (no proof artifact exists). Receipt metadata captures `proof_hash`, confidence, and `outgoing_prompt_hash` server-side.
+**Proxy ZK slow lane (historical, removed v0.25.0):** Injected same compact summary and top-level `evidence` object (ZK `proof_hash`, `engine_used`, `intent`, `outgoing_prompt_hash`). All requests now use FastLane evidence format (`attestation_hash`, no `proof_hash`).
 
 In all cases, individual transaction amounts, timestamps, and client identifiers stay out of the outbound LLM payload.
 
@@ -556,7 +546,7 @@ Individual rows, `user_name`, and `description` are **never fetched**.
 **4. Attestation** (`src/engine_fast.rs::attest_fast_lane`)
 
 ```
-SHA-256(
+payload = SHA-256(
   "marketing" ||
   1727740800_le || 1735689599_le ||
   41200000_le || 47_le || now_le ||
@@ -567,13 +557,8 @@ SHA-256(
 )
   → 32-byte payload hash
 
-le_bytes_to_integer(payload_hash) mod BN254_FIELD_ORDER
-  → signing scalar
-
-BabyJubJub EdDSA sign(bank_sk, signing scalar)
-  → (sig_r8_x, sig_r8_y, sig_s)
-
-attestation_hash = SHA-256("{sig_r8_x}:{sig_r8_y}:{sig_s}")
+sig = Ed25519_sign(bank_sk, payload)   // ed25519_dalek (RFC 8032)
+attestation_hash = SHA-256(hex(sig))
 ```
 
 **5. OpenAI payload (what actually crosses the perimeter)**
@@ -591,14 +576,16 @@ Total latency: **< 50 ms**.
 
 ---
 
-### Step 2 (ZK Slow Lane) — "What is the total payroll this quarter?"
+### Step 2 (ZK SlowLane — removed in v0.25.0) — "What is the total payroll this quarter?"
 
-**1. Intent + routing**
+> **Removed in v0.25.0.** `critical`-sensitivity tables now route to FastLane with Ed25519 attestation. Section kept as historical reference for v0.8.0–v0.24.x.
 
-Same extraction as above. `schema_config.json` has `"payroll": { "sensitivity": "critical" }`.
+**1. Intent + routing (historical)**
+
+Same extraction as above. `schema_config.json` had `"payroll": { "sensitivity": "critical" }`.
 
 ```rust
-decide_route(&intent, &schema) // → Route::ZkSlowLane
+decide_route(&intent, &schema) // → Route::ZkSlowLane  (historical; now → Route::FastLane)
 ```
 
 **2. Fetch private witnesses** (`src/db.rs::query_transactions`)
@@ -701,6 +688,8 @@ bb verify       # local soundness check before forwarding to OpenAI
 }
 ```
 
+> **Historical (v0.8.0–v0.24.x).** In v0.25.0+, `engine` is `"fastlane"` and `attestation_hash` replaces `proof_hash`.
+
 **What the verifier (and OpenAI) learns:** the aggregate ($4,250,000), the category name, the time range, and the proof hash. **What stays private:** every individual payroll amount, every employee's `user_name`, every transaction timestamp, the batch signatures, and the private key.
 
 ---
@@ -738,7 +727,7 @@ If you are running your own Postgres (not Supabase), you need PostgREST deployed
 
 3. `keys::load_or_generate_key()`
 
-4. `db::sign_transaction_batches()` (BabyJubJub EdDSA per batch)
+4. `db::sign_transaction_batches()` (Ed25519 per batch; BabyJubJub removed v0.25.0)
 
 5. `prover::generate_batched_prover_toml()`
 
@@ -775,13 +764,13 @@ Honest prover with valid signed data matching public inputs can produce a witnes
 
 ### FastLane caveat
 
-FastLane provides a BabyJubJub EdDSA attestation over the `(aggregate, query_descriptor)` pair — **not** a Zero-Knowledge proof. Key differences from the ZK path:
+FastLane provides an Ed25519 (RFC 8032) attestation over the `(aggregate, query_descriptor)` pair — **not** a Zero-Knowledge proof. Key differences from the ZK path (historical; ZK SlowLane removed v0.25.0):
 
 - **No circuit constraint.** There is no mathematical statement that the prover must satisfy. A malicious operator with the signing key could produce a valid attestation for an arbitrary aggregate without querying the database.
 - **No offline verification.** FastLane responses cannot be independently verified with `bb verify`. An auditor can confirm the `attestation_hash` was produced by the institution's key, but cannot prove the aggregate was derived from real database rows.
-- **Appropriate use.** FastLane is acceptable when the aggregate itself is non-sensitive and the institution trusts its own Zemtik deployment end-to-end (e.g., e-commerce revenue totals, public headcount figures). For sensitive tables, `"sensitivity": "critical"` forces the ZK path.
+- **Appropriate use.** FastLane is acceptable when the institution trusts its own Zemtik deployment end-to-end. All tables use FastLane in v0.25.0+.
 
-Policy (`schema_config.json` `"sensitivity"` field) is the only control that determines which path runs. Unknown tables always fall through to ZK SlowLane (fail-secure).
+Policy (`schema_config.json` `"sensitivity"` field) controls table configuration. All routes use FastLane in v0.25.0+ (ZK SlowLane removed).
 
 ---
 
@@ -789,12 +778,12 @@ Policy (`schema_config.json` `"sensitivity"` field) is the only control that det
 
 | Component | Technology | Notes |
 |-----------|------------|--------|
-| ZK circuit | Noir | 1.0.0-beta.19 |
-| Proof system | Barretenberg UltraHonk | `bb` v4.x (nightly in CI / README) |
-| EdDSA (Noir) | noir-lang/eddsa | vendored constraints |
+| ZK circuit | Noir | removed in v0.25.0 (was 1.0.0-beta.19) |
+| Proof system | Barretenberg UltraHonk | removed in v0.25.0 |
+| EdDSA (Noir) | noir-lang/eddsa | removed in v0.25.0 |
 | Orchestrator | Rust | edition 2021 |
 | DB | rusqlite / Supabase | `DB_BACKEND` |
-| Signing | babyjubjub-rs, poseidon-rs | BN254-aligned |
+| Signing | ed25519_dalek (RFC 8032) | FastLane attestation + session receipts; babyjubjub-rs removed v0.25.0 |
 | HTTP | axum, reqwest | Proxy + OpenAI |
 | Intent (embed) | fastembed 5, BGE-small-en ONNX | Optional feature `embed`; `regex-only` build skips |
 | Eval | `intent-eval` binary | Feature `eval`; labeled prompts in `eval/labeled_prompts.json` |
@@ -803,19 +792,19 @@ Policy (`schema_config.json` `"sensitivity"` field) is the only control that det
 
 ## Known Limitations
 
-1. **CRS / proof generation:** The full 500-transaction circuit (10 signed batches) is large; local SRS may be insufficient for `bb prove`. `nargo execute` still validates all constraints. Production should pin SRS or use a proving service.
+1. **CRS / proof generation (historical, removed v0.25.0):** The full 500-transaction circuit (10 signed batches) was large; local SRS was sometimes insufficient for `bb prove`. `nargo`/`bb` no longer required.
 
 2. **Deterministic demo key:** Bank key is generated or loaded from disk for demos; production should use an HSM or KMS.
 
-3. **Fixed batch geometry:** `TX_COUNT` and `BATCH_COUNT` are compile-time constants (currently 50 × 10 = 500 rows). Changing capacity requires recompiling the circuit and regenerating artifacts.
+3. **Fixed batch geometry (historical, removed v0.25.0):** `TX_COUNT` and `BATCH_COUNT` were compile-time constants (50 × 10 = 500 rows). FastLane has no fixed row geometry.
 
-4. **Query expressiveness:** ZK SlowLane supports SUM, COUNT, and AVG (composite). AVG runs two sequential proofs (~40–120s). MIN/MAX, GROUP BY, and multi-table JOINs require new circuit variants and are not supported.
+4. **Query expressiveness:** FastLane supports SUM, COUNT, and AVG. MIN/MAX, GROUP BY, and multi-table JOINs are not supported.
 
-5. **Public inputs sidecar:** Human-readable metadata in bundles is not separately committed inside the circuit (documented in verifier UX); rely on `bb verify` for proof / VK / binary public inputs.
+5. **Public inputs sidecar (historical, removed v0.25.0):** Human-readable metadata in ZK bundles was not committed inside the circuit. FastLane uses `attestation_hash` in `receipts.db` instead.
 
-6. **`bb verify` process cleanup:** `ZEMTIK_VERIFY_TIMEOUT_SECS` (default 120s) bounds how long the proxy waits for `bb verify`. A timeout returns HTTP 504 and kills and reaps the `bb` child process (fixed in v0.6.0 via `poll_child_with_timeout`). (Resolved: unbounded wait prior to v0.5.2; orphaned process prior to v0.6.0.)
+6. **`bb verify` process cleanup (historical, removed v0.25.0):** `ZEMTIK_VERIFY_TIMEOUT_SECS` bounded `bb verify` wait time. `bb` removed in v0.25.0.
 
-7. **Universal category hash (Sprint 2):** The circuit uses a Poseidon BN254 hash of the table key string instead of a hardcoded integer code. Any table defined in `schema_config.json` can run the ZK slow lane without a code change. The hash is computed by `poseidon_of_string()` in `db.rs` and verified cross-language against Noir `bn254::hash_3`.
+7. **Universal category hash (historical, removed v0.25.0):** The circuit used Poseidon BN254 hash of table key. FastLane uses SHA-256 of query descriptor instead.
 
 8. **FastLane data source:** FastLane supports two backends. With `DB_BACKEND=sqlite` (default), it queries the in-memory seeded SQLite ledger via `aggregate_table()`. With `DB_BACKEND=supabase` (and `SUPABASE_URL` + `SUPABASE_SERVICE_KEY` set), it queries PostgREST via `query_aggregate_table()` and signs the aggregate. The Supabase path is now fully generic (SUM/COUNT, any table) as of v0.7.0. Note: `DB_BACKEND=supabase` must be set explicitly — having Supabase credentials without this env var keeps the SQLite path active (ISSUE-001 fix, v0.7.0).
 
@@ -834,7 +823,7 @@ flowchart TD
     SkipCheck -->|yes| Skipped["Return SchemaValidationResult\n(skipped: true)"]
     SkipCheck -->|no| ZKTools
 
-    ZKTools["Probe ZK tools\nnargo --version\nbb --version"]
+    ZKTools["ZK tools probe removed in v0.25.0\n(nargo/bb no longer required)"]
     ZKTools --> ExPrompts
 
     ExPrompts["Warn: tables without\nexample_prompts\n(embedding fallback risk)"]
@@ -900,7 +889,7 @@ Raw Postgres error strings are **never** included in HTTP responses (S3 fix). Se
 | MCP audit endpoints | Bearer key (`ZEMTIK_MCP_API_KEY`), hard startup error if unset in `mcp-serve` mode |
 | Tunnel audit endpoints | Bearer key (`ZEMTIK_DASHBOARD_API_KEY`) |
 | Proxy API key | `ZEMTIK_PROXY_API_KEY` required; gates all inbound requests |
-| ZK proof verification | `bb verify` with configurable timeout (`ZEMTIK_VERIFY_TIMEOUT_SECS`) |
+| ZK proof verification | `bb verify` removed in v0.25.0 (`ZEMTIK_VERIFY_TIMEOUT_SECS` env var also removed) |
 | PII anonymization | Sidecar gRPC + regex fallback; vault cleared per-request + TTL eviction |
 
 ---
@@ -998,8 +987,8 @@ The following items are stable across patch and minor releases of `zemtik-core`.
 |--------|------|-------|
 | `ZemtikError` | `struct` | Opaque error wrapping internal `anyhow::Error` |
 | `EvidencePack` | `struct` | Attestation/proof bundle returned per request |
-| `EngineResult` | `enum` | `Ok(FastLaneResult)` \| `ZkProof { … }` |
-| `FastLaneResult` | `struct` | BabyJubJub attestation output |
+| `EngineResult` | `enum` | `Ok(FastLaneResult)` (ZkProof variant removed v0.25.0) |
+| `FastLaneResult` | `struct` | Ed25519 attestation output (signing_version 3) |
 | `IntentResult` | `struct` | Table match + confidence score |
 | `Route` | `enum` | Routing decision for a request |
 | `AuditRecord` | `struct` | Proxy request audit entry |

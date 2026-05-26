@@ -39,7 +39,7 @@ To disable anonymization (reads succeed without Docker, but no PII protection):
 
 ---
 
-Zemtik ships an MCP server that makes Claude Desktop safe for regulated industries. Every tool call is attested with a BabyJubJub EdDSA signature and logged to a tamper-evident audit database. In v0.18.0, `zemtik_read_file` supports PDF and DOCX extraction with hash separation (content hash vs. raw file hash). The `zemtik_analyze` tool adds PII tokenization: Claude calls it before reasoning on sensitive documents, so raw names, tax IDs, and financial identifiers never appear in Claude's context.
+Zemtik ships an MCP server that makes Claude Desktop safe for regulated industries. Every tool call is attested with an Ed25519 signature (RFC 8032) and logged to a tamper-evident audit database. In v0.18.0, `zemtik_read_file` supports PDF and DOCX extraction with hash separation (content hash vs. raw file hash). The `zemtik_analyze` tool adds PII tokenization: Claude calls it before reasoning on sensitive documents, so raw names, tax IDs, and financial identifiers never appear in Claude's context.
 
 **Verify setup before connecting Claude Desktop:**
 
@@ -62,7 +62,7 @@ This validates configuration, creates a test audit record in `mcp_audit.db`, and
 For each tool call, Zemtik:
 
 1. Executes the tool (FORK 1) and returns the result to Claude with zero added latency.
-2. Simultaneously (FORK 2, async, 1-second timeout): signs the call with a BabyJubJub EdDSA key and writes a signed audit record to `~/.zemtik/mcp_audit.db`.
+2. Simultaneously (FORK 2, async, 1-second timeout): signs the call with an Ed25519 key (RFC 8032) and writes a signed audit record to `~/.zemtik/mcp_audit.db`.
 
 The result is a tamper-evident log of every file read, HTTP fetch, and PII anonymization Claude performed, who authorized it, and when. Note: records are individually signed but not hash-chained — a deleted record leaves a gap without cryptographic evidence. See Known Audit/Compliance Limitations below.
 
@@ -84,7 +84,7 @@ The tool is **hidden** from Claude when `ZEMTIK_ANONYMIZER_ENABLED=false`.
 1. Accepts raw text (max 100 KB)
 2. Runs the text through the GLiNER/Presidio sidecar (regex fallback if sidecar unavailable)
 3. Returns `{"anonymized_text": "...", "entities_found": N, "entity_types": [...]}`
-4. Attests the transformation — `sha256(raw_input)` + `sha256(anonymized_output)` — with BabyJubJub EdDSA
+4. Attests the transformation — `sha256(raw_input)` + `sha256(anonymized_output)` — with Ed25519 (RFC 8032)
 5. Persists an audit record in `mcp_audit.db` with `tool_name: "zemtik_analyze"`
 
 ### Constraints
@@ -128,8 +128,8 @@ Each record in `mcp_audit.db` (and in `GET /mcp/audit` JSON output) contains:
 | `output_hash` | string (`sha256:<hex>`) | SHA-256 of the JSON-serialized tool result |
 | `preview_input` | string (≤500 chars) | First 500 characters of the tool input (URL or file path) |
 | `preview_output` | string (≤500 chars) | First 500 characters of the tool output |
-| `attestation_sig` | string (`<r.x>:<s>`) | BabyJubJub EdDSA signature — see Verification below |
-| `public_key_hex` | string (`<x>:<y>`) | BabyJubJub public key at time of signing |
+| `attestation_sig` | string (128-char hex) | Ed25519 signature — 128-char hex string (64 bytes) |
+| `public_key_hex` | string (64-char hex) | Ed25519 verifying key — 64-char hex string (32 bytes) |
 | `duration_ms` | integer | FORK 1 execution time in milliseconds |
 | `mode` | string | `tunnel` (observe-only) or `governed` (attestation sidecar in response) |
 
@@ -144,8 +144,8 @@ CREATE TABLE IF NOT EXISTS mcp_audit (
     output_hash     TEXT NOT NULL,           -- SHA-256 of JSON-serialized tool result
     preview_input   TEXT,                    -- first 500 chars of input (null if disabled)
     preview_output  TEXT,                    -- first 500 chars of output (null if disabled)
-    attestation_sig TEXT NOT NULL,           -- BabyJubJub EdDSA: "pubkey_hex:sig_hex"
-    public_key_hex  TEXT NOT NULL,           -- BabyJubJub public key
+    attestation_sig TEXT NOT NULL,           -- Ed25519 signature: 128-char hex (64 bytes)
+    public_key_hex  TEXT NOT NULL,           -- Ed25519 verifying key: 64-char hex (32 bytes)
     duration_ms     INTEGER NOT NULL,        -- FORK 1 execution time
     mode            TEXT NOT NULL,           -- "tunnel" or "governed"
     file_format     TEXT                     -- "pdf"/"docx"/"text" for zemtik_read_file; NULL otherwise
@@ -195,8 +195,8 @@ Output:
 │  output  sha256:e5f6a7b8...                                    │
 ├─────────────────────────────────────────────────────────────────┤
 │  Attestation   present                                          │
-│  pubkey  <64-char BabyJubJub public key hex>                   │
-│  sig     <BabyJubJub EdDSA signature>                          │
+│  pubkey  <64-char Ed25519 verifying key hex>                   │
+│  sig     <128-char Ed25519 signature hex>                      │
 ├─────────────────────────────────────────────────────────────────┤
 │  Preview input                                                  │
 │  (none — preview disabled)                                      │
@@ -222,7 +222,7 @@ curl -H "Accept: text/html" -H "Authorization: Bearer $ZEMTIK_MCP_API_KEY" \
 
 ## Verifying a Signature
 
-Each record includes the BabyJubJub public key that produced the signature, enabling offline verification without access to the Zemtik server.
+Each record includes the Ed25519 verifying key that produced the signature, enabling offline verification without access to the Zemtik server.
 
 ### What is signed
 
@@ -234,60 +234,60 @@ message = tool_name + input_hash + output_hash + ts
 
 Where `+` is string concatenation. `input_hash` and `output_hash` are always 71-character strings (`sha256:` + 64 hex digits), so the field boundaries are unambiguous.
 
-The message is then reduced modulo the BN254 scalar field order before signing:
+The SHA-256 digest is signed directly with Ed25519 (RFC 8032) — no BN254 field reduction.
 
-```text
-msg_bigint = SHA-256(message) mod BN254_r
-```
-
-### Verification using babyjubjub-rs (Rust)
+### Verification using ed25519-dalek (Rust)
 
 ```rust
-use babyjubjub_rs::PrivateKey;
-use num_bigint::BigInt;
-use sha2::{Digest, Sha256};
+use ed25519_dalek::{Signature, VerifyingKey, Verifier};
+use sha2::{Sha256, Digest};
+use hex;
 
-fn verify(record: &McpAuditRecord, public_key_x: &BigInt, public_key_y: &BigInt) -> bool {
-    let message = format!(
-        "{}{}{}{}",
-        record.tool_name, record.input_hash, record.output_hash, record.ts
-    );
-    let hash = Sha256::digest(message.as_bytes());
-    let bn254_r = BigInt::parse_bytes(
-        b"21888242871839275222246405745257275088548364400416034343698204186575808495617",
-        10,
-    ).unwrap();
-    let msg_bigint = BigInt::from_bytes_le(num_bigint::Sign::Plus, &hash) % &bn254_r;
+// Reconstruct verifying key from public_key_hex
+let pk_bytes: [u8; 32] = hex::decode(&record.public_key_hex)
+    .unwrap()
+    .try_into()
+    .unwrap();
+let verifying_key = VerifyingKey::from_bytes(&pk_bytes).unwrap();
 
-    // Parse sig: "r_b8.x:s"
-    let parts: Vec<&str> = record.attestation_sig.splitn(2, ':').collect();
-    // ... use babyjubjub_rs::verify(pk, sig, msg_bigint)
-    // TODO: Working BabyJubJub signature verification recipe — see issue in TODOS.md
-    unimplemented!("verification not yet wired — see TODOS.md")
-}
+// Reconstruct signature from attestation_sig
+let sig_bytes: [u8; 64] = hex::decode(&record.attestation_sig)
+    .unwrap()
+    .try_into()
+    .unwrap();
+let signature = Signature::from_bytes(&sig_bytes);
+
+// Reconstruct message: SHA-256 of the payload
+let message = format!(
+    "{}{}{}{}",
+    record.tool_name, record.input_hash, record.output_hash, record.ts
+);
+let msg_hash = Sha256::digest(message.as_bytes());
+
+// Verify
+verifying_key.verify(&msg_hash, &signature).expect("signature valid");
 ```
 
-### Verification using Python (independent check)
+### Verification using PyNaCl (Python)
 
 ```python
-# pip install pysha3 babyjubjub
-import hashlib, json
+import hashlib
+import nacl.signing
+import binascii
 
-def verify_record(record: dict, pub_key_x: int, pub_key_y: int) -> bool:
-    message = (
-        record["tool_name"]
-        + record["input_hash"]
-        + record["output_hash"]
-        + record["ts"]
-    )
-    digest = hashlib.sha256(message.encode()).digest()
-    BN254_r = 21888242871839275222246405745257275088548364400416034343698204186575808495617
-    msg_int = int.from_bytes(digest, "little") % BN254_r
-    # Parse attestation_sig: "<r_b8.x>:<s>"
-    r_x_str, s_str = record["attestation_sig"].split(":", 1)
-    # Use a babyjubjub Python library to verify (r_b8.x, s) against (pub_key_x, pub_key_y)
-    # TODO: Working BabyJubJub signature verification recipe — see issue in TODOS.md
-    raise NotImplementedError("verification not yet wired — see TODOS.md")
+pk_bytes = binascii.unhexlify(record["public_key_hex"])
+sig_bytes = binascii.unhexlify(record["attestation_sig"])
+verify_key = nacl.signing.VerifyKey(pk_bytes)
+
+message = (
+    record["tool_name"]
+    + record["input_hash"]
+    + record["output_hash"]
+    + record["ts"]
+)
+msg_hash = hashlib.sha256(message.encode()).digest()
+
+verify_key.verify(msg_hash, sig_bytes)  # raises if invalid
 ```
 
 ---
@@ -319,7 +319,7 @@ Audit records are stored in `~/.zemtik/mcp_audit.db` (SQLite). There is no autom
 
 ## Key Management
 
-The BabyJubJub signing key is stored at `~/.zemtik/keys/bank_sk` (POSIX mode 0600). It is auto-generated on first `zemtik mcp` or `zemtik mcp-serve` startup.
+The Ed25519 signing key is stored at `~/.zemtik/keys/bank_sk` (POSIX mode 0600). It is auto-generated on first `zemtik mcp` or `zemtik mcp-serve` startup.
 
 Each audit record includes the `public_key_hex` used to produce its signature. This means:
 - **Records signed before a key rotation remain verifiable** using the public key stored in each record.
@@ -339,7 +339,7 @@ The signing key is **hardcoded-denied** in `zemtik_read_file` — Claude cannot 
 | Path traversal via `zemtik_read_file` | HTTP server mode: requires explicit `ZEMTIK_MCP_ALLOWED_PATHS`. Empty list = deny all. |
 | Bearer token timing attack | `constant_time_eq` comparison on `/mcp/audit` and `/mcp/summary`. |
 | Unauthenticated tool calls from LAN | Default bind is `127.0.0.1:4001`. Startup warning if non-loopback. |
-| Audit record tampering | Each record is independently signed with BabyJubJub EdDSA. Verify with the `public_key_hex` field. |
+| Audit record tampering | Each record is independently signed with Ed25519 (RFC 8032). Verify with the `public_key_hex` field. |
 
 ### SSRF block error contract
 
@@ -367,7 +367,7 @@ Common `<reason>` values:
 
 The following gaps are documented and tracked in the issue backlog (see TODOS.md):
 
-- **No hash chain**: mcp_audit.db rows are individually signed (BabyJubJub EdDSA) but there is no `prev_record_hash` linking records into a chain. A deleted record leaves a gap with no cryptographic evidence of the deletion.
+- **No hash chain**: mcp_audit.db rows are individually signed (Ed25519) but there is no `prev_record_hash` linking records into a chain. A deleted record leaves a gap with no cryptographic evidence of the deletion.
 - **No replay protection**: Evidence Pack receipts do not include a server-generated nonce. An old valid receipt could be re-presented as evidence of a new query.
 - **No algorithm versioning**: Receipt records do not include an `alg` or `sig_version` field. Future algorithm changes will require a migration strategy.
 - **No NTP requirement**: Timestamps are written from the local system clock. Clock skew or manipulation is not detected.

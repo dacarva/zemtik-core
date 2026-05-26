@@ -78,21 +78,21 @@ Every request to zemtik is routed to one of five lanes based on intent classific
 
 ### 1. FastLane
 
-**What it does:** Runs a database aggregate (SUM or COUNT) against the matched table, signs the result with a BabyJubJub EdDSA key, and packages the result into an Evidence Pack. No zero-knowledge proof is generated.
+**What it does:** Runs a database aggregate (SUM or COUNT) against the matched table, signs the result with an Ed25519 key (RFC 8032, ed25519_dalek), and packages the result into an Evidence Pack. No zero-knowledge proof is generated.
 
 **When it runs:** When the matched table's `sensitivity` in `schema_config.json` is set to `"low"`.
 
 **v1 status: Shipped.** Fully operational for both SQLite and Supabase backends.
 
-### 2. ZK SlowLane
+### 2. ZK SlowLane (removed in v0.25.0)
 
-**What it does:** Generates transaction witnesses, runs the Noir mini-circuit (SUM or COUNT) with Poseidon commitments and EdDSA batch signing, and produces an UltraHonk proof via Barretenberg (`bb`). The proof is verified locally before the aggregate is forwarded to the AI model.
+> **Removed in v0.25.0.** All queries now route to FastLane. See CHANGELOG.
 
-**When it runs:** When the matched table's `sensitivity` is set to `"critical"`.
+**What it did:** Generated transaction witnesses, ran the Noir mini-circuit (SUM or COUNT) with Poseidon commitments and BabyJubJub EdDSA batch signing, and produced an UltraHonk proof via Barretenberg (`bb`). The proof was verified locally before the aggregate was forwarded to the AI model.
 
-**v1 status: Partial.** The witness generation and circuit execution pipeline is implemented. Proof generation via `bb prove` does not complete in the current upstream Barretenberg version — this is a blocker tracked in the issue backlog. Witnesses are generated but final proof output is not produced. Use FastLane for production deployments until this is resolved.
+**When it ran:** When the matched table's `sensitivity` was set to `"critical"`.
 
-> **Compliance note:** FastLane receipts are BabyJubJub digital signatures, not zero-knowledge proofs. If your regulatory requirement or contractual commitment specifies zero-knowledge proofs for data aggregation, the ZK SlowLane must be fully functional — FastLane does not satisfy that requirement in v1.
+> **Compliance note:** FastLane receipts are Ed25519 digital signatures (RFC 8032, ed25519_dalek), not zero-knowledge proofs. If your regulatory requirement specifies zero-knowledge proofs for data aggregation, FastLane does not satisfy that requirement.
 
 ### 3. Tunnel
 
@@ -104,7 +104,7 @@ Every request to zemtik is routed to one of five lanes based on intent classific
 
 ### 4. MCP
 
-**What it does:** Acts as an attestation proxy between Claude Desktop (or another MCP client) and tool calls. Every tool call is signed with BabyJubJub EdDSA and written to `mcp_audit.db`. Supports `zemtik_read_file`, `zemtik_fetch`, `zemtik_analyze`, and custom tools loaded from `mcp_tools.json`.
+**What it does:** Acts as an attestation proxy between Claude Desktop (or another MCP client) and tool calls. Every tool call is signed with Ed25519 (RFC 8032) and written to `mcp_audit.db`. Supports `zemtik_read_file`, `zemtik_fetch`, `zemtik_analyze`, and custom tools loaded from `mcp_tools.json`.
 
 **When it runs:** When launched as `zemtik mcp` (stdio) or `zemtik mcp-serve` (HTTP).
 
@@ -218,14 +218,14 @@ The word "receipt" refers to two unrelated features in zemtik. They share no cod
 | **SQLite file** | `receipts.db` | `session_receipts.db` |
 | **Unit of work** | One data query (intent → aggregate → ZK proof or FastLane signature) | One LLM API call (request + response hashed as a Merkle leaf) |
 | **What it certifies** | The answer to a structured data query was computed without exfiltrating raw rows | A stream of LLM calls during a session was recorded without modification |
-| **Signed with** | BabyJubJub EdDSA (FastLane) or embedded in Noir UltraHonk proof (SlowLane) | Ed25519 (session-level, covers the Merkle root) |
+| **Signed with** | Ed25519 (RFC 8032, FastLane, signing_version 3) | Ed25519 (session-level, covers the Merkle root) |
 
 ```text
 Standard proxy mode (:4000)           Receipt mode (:4002)
 ─────────────────────────────────      ─────────────────────────────────
 POST /v1/chat/completions              POST /v1/messages
-  → ZK pipeline / FastLane              → tee_and_record (Anthropic leaf)
-  → BabyJubJub / Noir proof           POST /v1/chat/completions
+  → FastLane (ZK SlowLane removed v0.25.0)  → tee_and_record (Anthropic leaf)
+  → Ed25519 attestation               POST /v1/chat/completions
   → receipts.db                         → tee_and_record (OpenAI leaf)
 GET /receipts   → HTML list                    ↓
 GET /verify/{id} → proof bundle        Merkle tree per session
