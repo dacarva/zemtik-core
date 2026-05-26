@@ -80,8 +80,10 @@ pub fn load_or_generate_key(keys_dir: &Path) -> anyhow::Result<[u8; 32]> {
     match open_opts.open(&key_path)
     {
         Ok(mut f) => {
-            // We won the creation race — write the seed, clean up on failure.
-            match f.write_all(&seed) {
+            // We won the creation race — write the seed, sync to disk, clean up on failure.
+            let result = f.write_all(&seed)
+                .and_then(|()| f.sync_all());
+            match result {
                 Ok(()) => Ok(seed),
                 Err(e) => {
                     let _ = std::fs::remove_file(&key_path);
