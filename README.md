@@ -18,24 +18,6 @@ See [Two Lanes](#two-lanes-fastlane-vs-zk-slowlane), [PII-Safe Document Processi
 
 ---
 
-## Two kinds of receipts
-
-Zemtik uses the word "receipt" for two unrelated features. If you hit a 501 on `/receipt/latest` or wondered why `/receipts` returns HTML instead of JSON, this is why.
-
-|   | ZK compliance receipt | Merkle session receipt |
-|---|---|---|
-| **Mode** | `ZEMTIK_MODE=standard` (default) | `ZEMTIK_MODE=receipt` |
-| **HTTP route** | `GET /receipts` (HTML list), `GET /verify/{id}` | `GET /receipt/latest`, `GET /receipt/status` |
-| **Port (docker compose)** | `:4000` | `:4002` |
-| **Data store** | `receipts.db` | `session_receipts.db` |
-| **What it proves** | A single data query was answered without exfiltrating private rows (ZK proof bundle — FastLane signature or SlowLane Noir proof) | A stream of LLM API calls was tamper-evidently recorded (RFC6962 Merkle hash tree + Ed25519 signature) |
-| **Built when** | Each prompt routed through the ZK pipeline | Each API call passes through the receipt-mode tee handler |
-| **Consumer example** | Evidence-pack auditor, compliance officer | PDF + QR exporter, DPO receipt viewer |
-
-The two modes are mutually exclusive in one process — `docker compose up` runs both side-by-side so you can use either feature without choosing.
-
----
-
 ## Quick Start (Docker)
 
 No Rust toolchain or ZK tools required.
@@ -71,12 +53,12 @@ ZEMTIK_LLM_PROVIDER=anthropic docker compose up --build
 
 | Image | Command | Size | Notes |
 |---|---|---|---|
-| Default (regex intent) | `docker compose up --build` | ~150 MB | No model download. **This is the variant published to GHCR.** Starts two services: proxy on `:4000` (ZK pipeline) and receipt proxy on `:4002` (Merkle session receipts). |
+| Default (regex intent) | `docker compose up --build` | ~150 MB | No model download. **This is the variant published to GHCR.** Starts proxy on `:4000` with Ed25519 FastLane attestation. |
 | Semantic intent (BGE-small-en) | `docker build --build-arg BUILD_FEATURES=embed --build-arg BUILDER_IMAGE=ubuntu:24.04 --build-arg RUNTIME_IMAGE=ubuntu:24.04 -t zemtik:embed .` | ~450 MB + 130 MB first-start download | Requires glibc 2.38+ (ubuntu:24.04). Local build only — not published to GHCR. |
 | Anonymizer — CPU (pre-built) | `ZEMTIK_ANONYMIZER_ENABLED=true docker compose --profile anonymizer up` | ~900 MB sidecar | Pulls `ghcr.io/dacarva/zemtik-sidecar:latest` automatically. `linux/amd64` only. CPU inference ~2–4s. |
 | Anonymizer — GPU (local build) | `INSTALL_CUDA=true DOCKER_BUILDKIT=1 docker compose --profile anonymizer build --secret id=hf_token,env=HF_TOKEN && ZEMTIK_ANONYMIZER_ENABLED=true docker compose --profile anonymizer up` | ~900 MB sidecar | CUDA 12.4, driver ≥ 550, `nvidia-container-toolkit` required. GPU inference ~50–100ms. Set `HF_TOKEN` for authenticated model CDN. |
 | MCP attestation server | `export ZEMTIK_MCP_API_KEY=<secret> && docker compose --profile mcp up` | no extra image | Reuses proxy image; exposes port 4001; `ZEMTIK_MCP_API_KEY` required |
-| Everything | `export ZEMTIK_MCP_API_KEY=<secret> && ZEMTIK_ANONYMIZER_ENABLED=true docker compose --profile anonymizer --profile mcp up` | ~150 MB proxy + ~900 MB sidecar | Proxy (4000) + receipt proxy (4002) + GLiNER sidecar (pre-built CPU) + MCP server (4001). For GPU sidecar add `INSTALL_CUDA=true DOCKER_BUILDKIT=1 docker compose --profile anonymizer build --secret id=hf_token,env=HF_TOKEN` first. |
+| Everything | `export ZEMTIK_MCP_API_KEY=<secret> && ZEMTIK_ANONYMIZER_ENABLED=true docker compose --profile anonymizer --profile mcp up` | ~150 MB proxy + ~900 MB sidecar | Proxy (4000) + GLiNER sidecar (pre-built CPU) + MCP server (4001). For GPU sidecar add `INSTALL_CUDA=true DOCKER_BUILDKIT=1 docker compose --profile anonymizer build --secret id=hf_token,env=HF_TOKEN` first. |
 
 > **POC status (v0.16.1):** working proof-of-concept, not a production product. ZK circuit capped at 500 transactions; FastLane supports SQLite (default) and Supabase; signing key is file-based. See [Known Limitations](#known-limitations-poc).
 
