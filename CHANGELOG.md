@@ -21,7 +21,10 @@ All notable changes to this project will be documented in this file.
   is not supported. Use SUM or COUNT. Config validation now returns an error on startup.
 - **Ed25519 replaces BabyJubJub**: FastLane attestation signatures are now Ed25519
   (RFC 8032) via `ed25519-dalek`. Existing receipts with BabyJubJub signatures
-  (`signing_version < 2`) remain in the DB but cannot be re-verified with the new key.
+  (`signing_version: 2`) remain in the DB but cannot be re-verified with the new key.
+- **`signing_version: 3`**: All new receipts written from v0.25.0 onward carry
+  `signing_version: 3` (Ed25519). Legacy rows with `signing_version: 2` are
+  BabyJubJub (v0.7–v0.24).
 - **`evidence_version: 3`**: All new evidence packs carry `evidence_version: 3`
   (Ed25519). Legacy JSON without the field deserializes as version 2.
 - **GPL dependencies removed**: `poseidon-rs` and `babyjubjub-rs` (both GPL-3.0)
@@ -40,6 +43,9 @@ All notable changes to this project will be documented in this file.
 - `ZEMTIK_SKIP_CIRCUIT_VALIDATION` — env var still parsed for backward-compat but is a no-op.
 - `Route::ZkSlowLane` enum variant removed; only `FastLane` and `GeneralLane` remain.
 - `zk_tools` block removed from `/health` response.
+- `EngineResult::SignError` dead variant removed — Ed25519 signing is infallible.
+- Dead ZK ZIP reader (`read_public_inputs_from_bundle`) removed from `/verify` handler.
+- `render_verify_page` signature simplified: `readable` ZK bundle parameter removed.
 
 ## [0.24.0] - 2026-05-21
 
