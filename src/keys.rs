@@ -86,7 +86,14 @@ pub fn load_or_generate_key(keys_dir: &Path) -> anyhow::Result<[u8; 32]> {
             match result {
                 Ok(()) => Ok(seed),
                 Err(e) => {
-                    let _ = std::fs::remove_file(&key_path);
+                    if let Err(rm_err) = std::fs::remove_file(&key_path) {
+                        eprintln!(
+                            "zemtik: warning: failed to remove incomplete key file {}: {} \
+                             (manual removal may be required)",
+                            key_path.display(),
+                            rm_err
+                        );
+                    }
                     Err(e).with_context(|| format!("write key to {}", key_path.display()))
                 }
             }
