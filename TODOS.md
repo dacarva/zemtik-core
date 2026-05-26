@@ -19,17 +19,13 @@ These 6 items were NOT DONE in the v0.25.0 plan and deferred to a follow-up PR.
 
 ### ~~P1 — NOTICE: add explicit MIT→BUSL version boundary statement~~ DONE in fix/pr55-conflicts (2026-05-26, /qa verified)
 
-### P2 — docs/LICENSING.md: 7-question FAQ
-- **What:** Create `docs/LICENSING.md` with a 7-question FAQ covering: what BUSL-1.1 means, what the Change Date is, what the Additional Use Grant permits, how the zemtik.com/pricing definition works, what happens to MIT-licensed versions, and how contributors are affected.
-- **Why:** Users and contributors need a plain-language FAQ. Identified in plan as PR2 scope.
-- **Effort:** S (CC: ~20min)
-- **Priority:** P2 — ships in v0.25.1 or follow-up
+### ~~P2 — docs/LICENSING.md: 7-question FAQ~~ DONE in feat/license-update PR2 (2026-05-26)
 
-### P2 — README: add 30-day notice banner for license change
-- **What:** Add a brief banner at the top of README.md noting the v0.25.0 license change from MIT to BUSL-1.1 with a link to the NOTICE and docs/LICENSING.md.
-- **Why:** Existing users who pull the repo after v0.25.0 should immediately see the license change. Identified as PR3 comms item.
-- **Effort:** XS (CC: ~5min)
-- **Priority:** P2
+### ~~P2 — README: add 30-day notice banner for license change~~ DONE in feat/license-update PR2 (2026-05-26)
+
+### ~~P3 — wiki: update Licensing Model + Architecture sections for BSL 1.1~~ DONE in chore/delete-vendor-eddsa (2026-05-26)
+
+### ~~P3 — GitHub Release v0.25.0: "v0.25.0 — BSL 1.1 + ZK SlowLane Deprecation"~~ DONE in chore/delete-vendor-eddsa (2026-05-26)
 
 ### P2 — Test: evidence_version serde backward compat (missing field → 2)
 - **What:** Add a unit test to `tests/test_evidence.rs` that deserializes an `EvidencePack` JSON object **without** the `evidence_version` field and asserts the deserialized value equals `2` (the serde default).
