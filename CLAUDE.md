@@ -151,7 +151,7 @@ Mini-circuit layout introduced in v0.8.0 and removed in v0.25.0. Historical refe
 - `circuit/count/` — COUNT circuit (used by COUNT and AVG queries)
 - `circuit/lib/` — Shared Noir library (Poseidon helpers, EdDSA wrappers)
 
-Each mini-circuit verified Poseidon commitments per signed batch and computed its respective aggregate. The vendored EdDSA library lives in `vendor/eddsa/`. AVG ran both circuits sequentially and combined results with a BabyJubJub attestation.
+Each mini-circuit verified Poseidon commitments per signed batch and computed its respective aggregate. The vendored EdDSA library lived in `vendor/eddsa/` (deleted in v0.25.1). AVG ran both circuits sequentially and combined results with a BabyJubJub attestation.
 
 ### Configuration
 

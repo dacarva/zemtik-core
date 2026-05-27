@@ -4,12 +4,7 @@
 
 These 6 items were NOT DONE in the v0.25.0 plan and deferred to a follow-up PR.
 
-### P1 — vendor/eddsa: delete stale vendored library (found by /ship adversarial review, 2026-05-26)
-- **What:** `vendor/eddsa/` is a vendored Noir/WASM EdDSA library (Apache-2.0) still tracked by git. The ZK SlowLane that used it was removed in v0.25.0. No source file references it. Its presence may confuse downstream recipients about the repo's license scope under BUSL-1.1.
-- **Why:** Dead code in vendor/; misleads license auditors; `NOTICE` doesn't list it. Should be deleted and NOTICE updated.
-- **Fix:** `git rm -r vendor/eddsa/` and verify no source file references it. Update `NOTICE` to remove or note the deletion.
-- **Effort:** XS (CC: ~5min)
-- **Priority:** P1 — ships in v0.25.1
+### ~~P1 — vendor/eddsa: delete stale vendored library~~ DONE in chore/delete-vendor-eddsa (2026-05-26)
 
 ### ~~P1 — install.sh: remove stale ZK tool references~~ DONE in fix/pr55-conflicts (2026-05-26, /qa verified)
 
@@ -17,23 +12,16 @@ These 6 items were NOT DONE in the v0.25.0 plan and deferred to a follow-up PR.
 
 ### ~~P1 — NOTICE: add explicit MIT→BUSL version boundary statement~~ DONE in fix/pr55-conflicts (2026-05-26, /qa verified)
 
-### P2 — docs/LICENSING.md: 7-question FAQ
-- **What:** Create `docs/LICENSING.md` with a 7-question FAQ covering: what BUSL-1.1 means, what the Change Date is, what the Additional Use Grant permits, how the zemtik.com/pricing definition works, what happens to MIT-licensed versions, and how contributors are affected.
-- **Why:** Users and contributors need a plain-language FAQ. Identified in plan as PR2 scope.
-- **Effort:** S (CC: ~20min)
-- **Priority:** P2 — ships in v0.25.1 or follow-up
+### ~~P2 — docs/LICENSING.md: 7-question FAQ~~ DONE in feat/license-update PR2 (2026-05-26)
 
-### P2 — README: add 30-day notice banner for license change
-- **What:** Add a brief banner at the top of README.md noting the v0.25.0 license change from MIT to BUSL-1.1 with a link to the NOTICE and docs/LICENSING.md.
-- **Why:** Existing users who pull the repo after v0.25.0 should immediately see the license change. Identified as PR3 comms item.
-- **Effort:** XS (CC: ~5min)
-- **Priority:** P2
+### ~~P2 — README: add 30-day notice banner for license change~~ DONE in feat/license-update PR2 (2026-05-26)
 
-### P2 — Test: evidence_version serde backward compat (missing field → 2)
-- **What:** Add a unit test to `tests/test_evidence.rs` that deserializes an `EvidencePack` JSON object **without** the `evidence_version` field and asserts the deserialized value equals `2` (the serde default).
-- **Why:** The `default_evidence_version()` function's behavior is critical for reading legacy DB receipts. No test currently exercises the "missing field deserializes as 2" path.
-- **Effort:** XS (CC: ~5min)
-- **Priority:** P2
+### ~~P3 — wiki: update Licensing Model + Architecture sections for BSL 1.1~~ DONE in chore/delete-vendor-eddsa (2026-05-26)
+
+### ~~P3 — GitHub Release v0.25.0: "v0.25.0 — BSL 1.1 + ZK SlowLane Deprecation"~~ DONE in chore/delete-vendor-eddsa (2026-05-26)
+
+### ~~P2 — Test: evidence_version serde backward compat (missing field → 2)~~ DONE in chore/delete-vendor-eddsa (2026-05-26)
+- Added `test_evidence_version_backward_compat_default` in `tests/test_evidence.rs`: deserializes an `EvidencePack` JSON without the `evidence_version` field and asserts default = 2 via `default_evidence_version()`.
 
 ### P2 — Docs: update BabyJubJub/ZK references to Ed25519 across docs/ (found by /ship docs scan, 2026-05-26)
 - **What:** Many docs still describe BabyJubJub attestation as the current signing mechanism and reference nargo/bb/Noir/ZK proofs as active. Key files:
@@ -468,7 +456,7 @@ Added from `/plan-devex-review` of fix/general-queries.
   RAII `RunDirGuard` (Drop impl) cleans up on all exit paths in both `main.rs` and `proxy.rs`.
 
 ### ~~Installation-specific signing key (replace hardcoded BANK_SK_SEED)~~ ✓ DONE (feat/distribution-improvement, 2026-03-27)
-- `keys::load_or_generate_key` generates a random 32-byte BabyJubJub private key on first run,
+- `keys::load_or_generate_key` generates a random 32-byte Ed25519 seed on first run (BabyJubJub pre-v0.25.0),
   written to `~/.zemtik/keys/bank_sk` with mode `0600`. Public key fingerprint logged at startup.
 
 ---

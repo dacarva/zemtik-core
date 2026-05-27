@@ -2,6 +2,22 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.25.2] - 2026-05-26
+
+### Fixed
+
+- **`keys.rs` cleanup safety**: `load_or_generate_key()` now surfaces an `eprintln!` warning when
+  `remove_file()` fails during write/sync error cleanup. Previously `let _` silently discarded the
+  error, leaving an irrecoverable orphaned file on filesystems that deny deletion after a partial
+  write (e.g. read-only mounts or permission-restricted environments), causing permanent startup
+  failure on every subsequent run. The warning includes the path and underlying OS error.
+- **`vendor/eddsa/` removed**: Deleted stale 16-file vendored Noir/WASM EdDSA library
+  (`@aztec/bb.js` wrapper) used exclusively by the ZK SlowLane (removed in v0.25.0).
+  No functional change — the library was already unreferenced in Rust source.
+- **Backward-compat test**: Added `test_evidence_version_backward_compat_default` in
+  `tests/test_evidence.rs` verifying that `EvidencePack` JSON without an `evidence_version` field
+  deserializes with default value 2.
+
 ## [0.25.1] - 2026-05-26
 
 ### Fixed
