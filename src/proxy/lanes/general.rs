@@ -271,17 +271,8 @@ pub(in crate::proxy) async fn handle_general_lane(
             tokens,
         ).await.map(|(_leaf_idx, sid)| sid)
     };
-    // Backfill session_id into the DB receipt row.
-    if let Some(ref sid) = recorded_session_id {
-        let db_guard = state.receipts_db.lock().unwrap_or_else(|e| e.into_inner());
-        if let Err(e) = receipts::update_evidence_json(
-            &db_guard,
-            &receipt_id,
-            &serde_json::json!({"session_id": sid}).to_string(),
-        ) {
-            eprintln!("[GENERAL_LANE] WARN: failed to backfill session_id for receipt {}: {}", receipt_id, e);
-        }
-    }
+    // session_id is included in the final evidence_json write below (not backfilled here —
+    // the early-write approach was a bug: the final evidence object would overwrite it).
 
     // Extract _zemtik_resolved_model from AnthropicBackend and inject into zemtik_meta.
     // Also update the "model" field so the evidence pack reflects the actual model used,
@@ -368,6 +359,21 @@ pub(in crate::proxy) async fn handle_general_lane(
         });
         if let Some(anon) = zemtik_meta.get("anonymizer") {
             evidence["anonymizer"] = anon.clone();
+        }
+        // Populate pii_category_breakdown from per_category_counts so the DPO report
+        // shows the anonymization breakdown for general_lane receipts.
+        if let Some(ref meta) = anon_meta {
+            if !meta.per_category_counts.is_empty() {
+                let mut breakdown: Vec<_> = meta.per_category_counts.iter()
+                    .map(|(cat, cnt)| serde_json::json!({"category": cat, "count": cnt}))
+                    .collect();
+                breakdown.sort_by_key(|e| e["category"].as_str().unwrap_or("").to_owned());
+                evidence["pii_category_breakdown"] = serde_json::Value::Array(breakdown);
+            }
+        }
+        // Include session_id when record_leaf succeeded (single write — no early backfill).
+        if let Some(ref sid) = recorded_session_id {
+            evidence["session_id"] = serde_json::Value::String(sid.clone());
         }
         if let Ok(json) = serde_json::to_string(&evidence) {
             let db_guard = state.receipts_db.lock().unwrap_or_else(|e| e.into_inner());
