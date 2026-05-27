@@ -351,8 +351,8 @@ pub(in crate::proxy) async fn build_fast_lane_response(
         .map_err(ProxyError::Internal)?;
 
     // Record Merkle leaf for this FastLane request.
-    // FastLane passes None tokens — no PII anonymization on this lane.
-    {
+    // Capture session_id so it can be patched into the HTTP response envelope below.
+    let recorded_session_id: Option<String> = {
         let resp_bytes = serde_json::to_vec(&resp_body).unwrap_or_default();
         let resp_hash: [u8; 32] = Sha256::digest(&resp_bytes).into();
         let provider = match state.config.llm_provider.as_str() {
@@ -383,7 +383,7 @@ pub(in crate::proxy) async fn build_fast_lane_response(
             let db_guard = state.receipts_db.lock().unwrap_or_else(|e| e.into_inner());
             if let Ok(mut json_val) = serde_json::to_value(ev) {
                 if let Some(obj) = json_val.as_object_mut() {
-                    obj.insert("session_id".to_owned(), serde_json::Value::String(session_id_str));
+                    obj.insert("session_id".to_owned(), serde_json::Value::String(session_id_str.clone()));
                 }
                 if let Ok(json_str) = serde_json::to_string(&json_val) {
                     if let Err(e) = receipts::update_evidence_json(&db_guard, receipt_id, &json_str) {
@@ -391,8 +391,11 @@ pub(in crate::proxy) async fn build_fast_lane_response(
                     }
                 }
             }
+            Some(session_id_str)
+        } else {
+            None
         }
-    }
+    };
 
     // Strip _zemtik_resolved_model from resp_body; inject into zemtik_meta after it exists (D7).
     // zemtik_meta is created later via entry().or_insert_with(), so save the value now.
@@ -453,7 +456,14 @@ pub(in crate::proxy) async fn build_fast_lane_response(
         }
     }
 
-    let envelope = zemtik_evidence_envelope(ev, intent).map_err(|e| ProxyError::Internal(anyhow::Error::new(e)))?;
+    let mut envelope = zemtik_evidence_envelope(ev, intent).map_err(|e| ProxyError::Internal(anyhow::Error::new(e)))?;
+    // Patch session_id into the client-visible envelope so callers see it in the response
+    // (ev.session_id is None at build time; session_id is only known after record_leaf).
+    if let Some(ref sid) = recorded_session_id {
+        if let Some(obj) = envelope.as_object_mut() {
+            obj.insert("session_id".to_owned(), serde_json::Value::String(sid.clone()));
+        }
+    }
     if let Some(obj) = resp_body.as_object_mut() {
         obj.insert("evidence".to_string(), envelope);
     }
