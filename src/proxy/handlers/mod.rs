@@ -710,7 +710,9 @@ fn dpo_law_sentence(country: &str) -> &'static str {
         "AR" => "Este tratamiento se rige por la Ley 25.326 de Protección de Datos Personales (Argentina). El titular puede ejercer sus derechos de acceso, rectificación, actualización o supresión contactando al responsable del tratamiento.",
         "BR" => "Este tratamento é regido pela LGPD — Lei Geral de Proteção de Dados (Lei 13.709/2018). O titular pode exercer seus direitos de acesso, correção, exclusão e portabilidade entrando em contato com o controlador.",
         "MX" => "Este tratamiento se rige por la Ley Federal de Protección de Datos Personales en Posesión de los Particulares (LFPDPPP, México). El titular puede ejercer derechos ARCO contactando al responsable del tratamiento.",
-        "US" | "CA" => "This processing may be subject to CCPA/CPRA (California) or applicable U.S. state privacy laws. Data subjects may have rights to access, delete, or opt out of the sale of their personal information.",
+        // ISO 3166-1 "CA" = Canada (PIPEDA / Loi 25 Québec), NOT California (US state, no alpha-2).
+        "CA" => "This processing is subject to Canada's Personal Information Protection and Electronic Documents Act (PIPEDA) and applicable provincial privacy laws (e.g., Loi 25 in Québec). Data subjects may exercise their rights of access, correction, and withdrawal of consent by contacting the data controller.",
+        "US" => "This processing may be subject to CCPA/CPRA (California) or applicable U.S. state privacy laws. Data subjects may have rights to access, delete, or opt out of the sale of their personal information.",
         _ => "This data processing is subject to applicable data protection laws. Data subjects may have rights of access, rectification, and erasure under relevant regulations.",
     }
 }

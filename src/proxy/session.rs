@@ -381,12 +381,19 @@ pub struct SessionReceiptRow {
     pub openai_count: u64,
     pub signing_key_id: String,
     pub signature: String,
+    /// Schema version: "v1" = no token set, "v2" = session_content_hash committed.
+    /// Required by external verifiers to reconstruct the correct sig_payload.
+    pub schema_version: String,
+    /// SHA-256(sorted anonymized tokens) committed into the v2 Ed25519 sig payload.
+    /// None for v1 sessions (anonymizer off or FastLane-only session).
+    pub session_content_hash: Option<String>,
 }
 
 pub fn get_latest_session_receipt(conn: &Connection) -> anyhow::Result<Option<SessionReceiptRow>> {
     let mut stmt = conn.prepare(
         "SELECT id, started_at, closed_at, leaf_count, merkle_root,
-                anthropic_count, openai_count, signing_key_id, signature
+                anthropic_count, openai_count, signing_key_id, signature,
+                COALESCE(schema_version, 'v1'), session_content_hash
          FROM session_receipts
          ORDER BY closed_at DESC
          LIMIT 1"
@@ -403,6 +410,8 @@ pub fn get_latest_session_receipt(conn: &Connection) -> anyhow::Result<Option<Se
             openai_count: row.get::<_, i64>(6)? as u64,
             signing_key_id: row.get(7)?,
             signature: row.get(8)?,
+            schema_version: row.get(9)?,
+            session_content_hash: row.get(10)?,
         }))
     } else {
         Ok(None)
@@ -412,7 +421,8 @@ pub fn get_latest_session_receipt(conn: &Connection) -> anyhow::Result<Option<Se
 pub fn list_session_receipts(conn: &Connection, limit: usize) -> anyhow::Result<Vec<SessionReceiptRow>> {
     let mut stmt = conn.prepare(
         "SELECT id, started_at, closed_at, leaf_count, merkle_root,
-                anthropic_count, openai_count, signing_key_id, signature
+                anthropic_count, openai_count, signing_key_id, signature,
+                COALESCE(schema_version, 'v1'), session_content_hash
          FROM session_receipts
          ORDER BY closed_at DESC
          LIMIT ?1"
@@ -430,6 +440,8 @@ pub fn list_session_receipts(conn: &Connection, limit: usize) -> anyhow::Result<
             openai_count: row.get::<_, i64>(6)? as u64,
             signing_key_id: row.get(7)?,
             signature: row.get(8)?,
+            schema_version: row.get(9)?,
+            session_content_hash: row.get(10)?,
         });
     }
     Ok(results)
@@ -464,7 +476,8 @@ pub fn get_session_leaves(conn: &Connection, session_id: &str) -> anyhow::Result
 pub fn get_session_receipt_by_id(conn: &Connection, session_id: &str) -> anyhow::Result<Option<SessionReceiptRow>> {
     let mut stmt = conn.prepare(
         "SELECT id, started_at, closed_at, leaf_count, merkle_root,
-                anthropic_count, openai_count, signing_key_id, signature
+                anthropic_count, openai_count, signing_key_id, signature,
+                COALESCE(schema_version, 'v1'), session_content_hash
          FROM session_receipts
          WHERE id = ?1"
     )?;
@@ -480,6 +493,8 @@ pub fn get_session_receipt_by_id(conn: &Connection, session_id: &str) -> anyhow:
             openai_count: row.get::<_, i64>(6)? as u64,
             signing_key_id: row.get(7)?,
             signature: row.get(8)?,
+            schema_version: row.get(9)?,
+            session_content_hash: row.get(10)?,
         }))
     } else {
         Ok(None)
