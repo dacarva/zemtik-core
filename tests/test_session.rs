@@ -360,3 +360,48 @@ async fn test_session_content_hash_bound_to_signature() {
 
 // ── G17: None tokens → schema_version v1 + session_content_hash NULL ──────
 // (Covered by test_schema_version_v1_no_tokens_v2_with_tokens above — schema_version v1 case)
+
+// ── G18: SessionReceiptRow exposes schema_version + session_content_hash ────
+
+#[tokio::test]
+async fn test_session_receipt_row_schema_version_and_hash_fields() {
+    use zemtik::session_test::{new_session_store, record_leaf, close_and_sign, get_latest_session_receipt};
+    use ed25519_dalek::SigningKey;
+
+    let req = [0x42u8; 32];
+    let resp = [0x43u8; 32];
+    let seed = [0x44u8; 32];
+
+    // v2 session (with token) → row.schema_version == "v2" + row.session_content_hash == Some(64-char hex)
+    let store = new_session_store();
+    let db = make_session_db();
+    record_leaf(&store, &db, "__global__", &req, &resp, "openai", "general",
+        Some(vec!["[[Z:beef:0]]".to_owned()])).await;
+    let sk = SigningKey::from_bytes(&seed);
+    close_and_sign(&store, &db, "__global__", &sk, "k", "h", "2026-05-27T00:00:00Z").await;
+    {
+        let conn = db.lock().unwrap();
+        let row = get_latest_session_receipt(&conn).unwrap().unwrap();
+        assert_eq!(row.schema_version, "v2",
+            "v2 session must expose schema_version='v2' via SessionReceiptRow (needed by external verifiers)");
+        assert!(row.session_content_hash.is_some(),
+            "v2 session must expose session_content_hash via SessionReceiptRow");
+        assert_eq!(row.session_content_hash.as_deref().map(|h| h.len()), Some(64),
+            "session_content_hash must be a 64-char hex-encoded SHA-256");
+    }
+
+    // v1 session (no tokens) → row.schema_version == "v1" + row.session_content_hash == None
+    let store2 = new_session_store();
+    let db2 = make_session_db();
+    record_leaf(&store2, &db2, "__global__", &req, &resp, "openai", "fast", None).await;
+    let sk2 = SigningKey::from_bytes(&seed);
+    close_and_sign(&store2, &db2, "__global__", &sk2, "k", "h", "2026-05-27T00:00:00Z").await;
+    {
+        let conn = db2.lock().unwrap();
+        let row = get_latest_session_receipt(&conn).unwrap().unwrap();
+        assert_eq!(row.schema_version, "v1",
+            "v1 session (no tokens) must expose schema_version='v1' via SessionReceiptRow");
+        assert!(row.session_content_hash.is_none(),
+            "v1 session must have session_content_hash=None in SessionReceiptRow");
+    }
+}
