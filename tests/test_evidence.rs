@@ -1,5 +1,5 @@
 use zemtik::evidence::{build_evidence_pack, evidence_summary};
-use zemtik::types::{ComplianceExtras, EvidencePack};
+use zemtik::types::{ComplianceExtras, ControllerIdentity, EvidencePack, PiiCategoryEntry};
 
 fn make_ev(hash: Option<String>) -> EvidencePack {
     let (human_summary, checks_performed) =
@@ -151,6 +151,59 @@ fn test_v3_json_deserializes_with_compliance_defaults() {
     assert!(pack.law_references.is_empty(), "law_references must default to empty vec");
     assert!(pack.session_id.is_none(), "session_id must default to None");
     assert!(pack.session_content_hash.is_none(), "session_content_hash must default to None");
+}
+
+// ── G19: ComplianceExtras with all fields populated flows through build_evidence_pack ──
+
+#[test]
+fn test_compliance_extras_populated_fields_in_evidence_pack() {
+    let (human_summary, checks_performed) =
+        evidence_summary("fast_lane", "transactions", "SUM", 50);
+    let extras = ComplianceExtras {
+        pii_category_breakdown: Some(vec![
+            PiiCategoryEntry { category: "PERSON".to_owned(), count: 2 },
+            PiiCategoryEntry { category: "CO_NIT".to_owned(), count: 1 },
+        ]),
+        controller_identity: Some(ControllerIdentity {
+            name: "Acme Corp".to_owned(),
+            tax_id: "900-123-456-1".to_owned(),
+            country: "CO".to_owned(),
+        }),
+        law_references: vec!["Ley 1581 de 2012".to_owned(), "Decreto 1074 de 2015".to_owned()],
+        session_id: Some("ses-test-001".to_owned()),
+        session_content_hash: Some("deadbeef".to_owned()),
+    };
+    let ev = build_evidence_pack(
+        "extras-test-id", "fast_lane", 9999, 50, None,
+        Some("attest-hex".to_owned()), "key-id", "schema-hash",
+        "2026-01-01T00:00:00Z", Some(0.90), None, None,
+        human_summary, checks_performed, "openai".to_owned(), extras,
+    );
+    assert_eq!(ev.evidence_version, 4);
+    let breakdown = ev.pii_category_breakdown.as_ref().expect("pii_category_breakdown must be Some");
+    assert_eq!(breakdown.len(), 2);
+    assert_eq!(breakdown[0].category, "PERSON");
+    assert_eq!(breakdown[0].count, 2);
+    let ci = ev.controller_identity.as_ref().expect("controller_identity must be Some");
+    assert_eq!(ci.name, "Acme Corp");
+    assert_eq!(ci.country, "CO");
+    assert_eq!(ev.law_references, vec!["Ley 1581 de 2012", "Decreto 1074 de 2015"]);
+    assert_eq!(ev.session_id.as_deref(), Some("ses-test-001"));
+    assert_eq!(ev.session_content_hash.as_deref(), Some("deadbeef"));
+}
+
+// ── G20: evidence_version=4 serializes/deserializes correctly in JSON ─────────
+
+#[test]
+fn test_evidence_pack_v4_json_round_trip() {
+    let ev = make_ev(None);
+    let json = serde_json::to_string(&ev).expect("serialize must not fail");
+    assert!(json.contains("\"evidence_version\":4"), "serialized JSON must contain evidence_version:4");
+    let back: EvidencePack = serde_json::from_str(&json).expect("deserialize must not fail");
+    assert_eq!(back.evidence_version, 4);
+    assert!(back.pii_category_breakdown.is_none());
+    assert!(back.controller_identity.is_none());
+    assert!(back.law_references.is_empty());
 }
 
 // ── G12: EvidencePack implements Clone + Debug ────────────────────────────────

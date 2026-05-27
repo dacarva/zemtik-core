@@ -894,6 +894,42 @@ fn test_v12_migration_adds_compliance_columns() {
     assert_eq!(count, 1, "session_receipts.session_content_hash must exist after v12 migration");
 }
 
+// ── G21: v12 compliance JSON columns round-trip through insert_receipt / get_receipt ─
+
+#[test]
+fn test_compliance_json_columns_round_trip() {
+    let conn = open_in_memory().unwrap();
+    let mut r = sample_receipt("g21-compliance-uuid");
+    r.pii_categories_json = Some(r#"[{"category":"PERSON","count":2}]"#.to_owned());
+    r.controller_identity_json = Some(r#"{"name":"Acme","tax_id":"900-1","country":"CO"}"#.to_owned());
+    r.law_references_json = Some(r#"["Ley 1581 de 2012"]"#.to_owned());
+    insert_receipt(&conn, &r).unwrap();
+
+    let found = get_receipt(&conn, "g21-compliance-uuid").unwrap().unwrap();
+    assert_eq!(
+        found.pii_categories_json.as_deref(),
+        Some(r#"[{"category":"PERSON","count":2}]"#),
+        "pii_categories_json must round-trip through insert_receipt → get_receipt"
+    );
+    assert_eq!(
+        found.controller_identity_json.as_deref(),
+        Some(r#"{"name":"Acme","tax_id":"900-1","country":"CO"}"#),
+        "controller_identity_json must round-trip"
+    );
+    assert_eq!(
+        found.law_references_json.as_deref(),
+        Some(r#"["Ley 1581 de 2012"]"#),
+        "law_references_json must round-trip"
+    );
+
+    // list_receipts must also return the compliance columns
+    let list = list_receipts(&conn, 50).unwrap();
+    let row = list.iter().find(|r| r.id == "g21-compliance-uuid").unwrap();
+    assert_eq!(row.pii_categories_json, r.pii_categories_json, "list_receipts must return pii_categories_json");
+    assert_eq!(row.controller_identity_json, r.controller_identity_json, "list_receipts must return controller_identity_json");
+    assert_eq!(row.law_references_json, r.law_references_json, "list_receipts must return law_references_json");
+}
+
 // ── G7: insert_receipt with session_id round-trips through DB ─────────────────
 
 #[test]

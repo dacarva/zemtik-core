@@ -707,6 +707,22 @@ fn controller_identity_none_when_not_configured() {
     assert!(ci.is_none(), "no ZEMTIK_CONTROLLER_* vars must return None");
 }
 
+// ── G22: controller_identity() returns None when any var is whitespace-only ────
+
+#[test]
+fn controller_identity_whitespace_only_returns_none() {
+    // All three vars set but one is whitespace-only → treated as not-set → None
+    let e = env(&[
+        ("ZEMTIK_CONTROLLER_NAME", "Acme Corp"),
+        ("ZEMTIK_CONTROLLER_TAX_ID", "   "),   // whitespace-only → stripped to empty
+        ("ZEMTIK_CONTROLLER_COUNTRY", "CO"),
+    ]);
+    let config = load_from_sources(None, &e, &default_cli()).unwrap();
+    let ci = config.controller_identity();
+    // TAX_ID env var is whitespace-only → trimmed to empty → not stored → count < 3 → None
+    assert!(ci.is_none(), "whitespace-only var must cause controller_identity() to return None");
+}
+
 // ── G9: TableConfig with law_references array → 2 entries; absent → empty vec ─
 
 #[test]

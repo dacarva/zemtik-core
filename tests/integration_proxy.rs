@@ -2387,3 +2387,51 @@ async fn evidence_report_dpo_text_adapts_by_country() {
         html.len()
     );
 }
+
+// ── G19: FastLane response contains populated session_id (regression: afd033a) ─
+// Regression: session_id was always null in the HTTP response because record_leaf
+// returned the UUID inside an anonymous {} block that was dropped before the
+// evidence envelope was built. Verify the fix holds.
+#[tokio::test]
+async fn fastlane_response_evidence_session_id_is_populated() {
+    let (addr, mock_openai) = spawn_test_proxy().await;
+    mount_openai_chat_mock(&mock_openai).await;
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("http://{}/v1/chat/completions", addr))
+        .header("Authorization", "Bearer test-key")
+        .json(&serde_json::json!({
+            "model": "gpt-5.4-nano",
+            "messages": [{"role": "user", "content": "Q1 2024 aws_spend total"}]
+        }))
+        .send()
+        .await
+        .expect("POST /v1/chat/completions failed");
+
+    assert_eq!(resp.status(), 200, "proxy must return 200 for FastLane query");
+
+    let body: Value = resp.json().await.expect("response must be JSON");
+
+    // session_id must be present and non-null in the client-visible evidence envelope
+    let session_id_val = &body["evidence"]["session_id"];
+    assert!(
+        !session_id_val.is_null(),
+        "evidence.session_id must not be null (regression afd033a); got body={:?}",
+        body
+    );
+
+    let session_id_str = session_id_val
+        .as_str()
+        .expect("evidence.session_id must be a string");
+
+    // Must be a valid UUID v4
+    let parsed = uuid::Uuid::parse_str(session_id_str)
+        .ok()
+        .filter(|u| u.get_version() == Some(uuid::Version::Random));
+    assert!(
+        parsed.is_some(),
+        "evidence.session_id must be a valid UUID v4, got: {}",
+        session_id_str
+    );
+}
