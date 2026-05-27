@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::anonymizer::Vault;
-use crate::types::{ComplianceExtras, EngineResult, FastLaneResult, IntentResult};
+use crate::types::{ComplianceExtras, EngineResult, FastLaneResult, IntentResult, PiiCategoryEntry};
 use crate::{db, engine_fast, evidence, receipts};
 use super::super::{session, state::ProxyState};
 use super::super::ProxyError;
@@ -194,11 +194,21 @@ pub(in crate::proxy) async fn handle_fast_lane(
         fl.row_count,
     );
     let extras = ComplianceExtras {
-        pii_category_breakdown: None, // FastLane: no per-request anonymizer breakdown
+        pii_category_breakdown: anon_meta.as_ref().and_then(|meta| {
+            if meta.per_category_counts.is_empty() {
+                None
+            } else {
+                let mut breakdown: Vec<PiiCategoryEntry> = meta.per_category_counts.iter()
+                    .map(|(cat, &cnt)| PiiCategoryEntry { category: cat.clone(), count: cnt })
+                    .collect();
+                breakdown.sort_by(|a, b| a.category.cmp(&b.category));
+                Some(breakdown)
+            }
+        }),
         controller_identity: state.config.controller_identity(),
         law_references: table_config.law_references.clone(),
         session_id: None,             // filled in after record_leaf below
-        session_content_hash: None,   // FastLane passes None tokens → no hash
+        session_content_hash: None,   // filled in after record_leaf (vault tokens passed below)
     };
     let ev = evidence::build_evidence_pack(
         &receipt_id,
@@ -350,6 +360,14 @@ pub(in crate::proxy) async fn build_fast_lane_response(
             "gemini" => "gemini",
             _ => "openai",
         };
+        // Pass vault tokens so session_content_hash is computed when PII was anonymized.
+        let vault_tokens: Option<Vec<String>> = vault.as_ref().map(|vlt| {
+            let mut toks: Vec<String> = vlt.iter().map(|e| e.token.clone()).collect();
+            toks.sort();
+            toks.dedup();
+            toks
+        }).filter(|t| !t.is_empty());
+
         if let Some((_leaf_idx, session_id_str)) = session::record_leaf(
             &state.session_store,
             &state.session_db,
@@ -358,7 +376,7 @@ pub(in crate::proxy) async fn build_fast_lane_response(
             &resp_hash,
             provider,
             "fast",
-            None, // FastLane: no anonymized tokens
+            vault_tokens,
         ).await {
             // Backfill session_id into the evidence_json DB column.
             // ev is &EvidencePack — serialize a patched copy using serde_json merge.
