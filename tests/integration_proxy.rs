@@ -380,10 +380,10 @@ async fn fast_lane_evidence_fields_are_correct() {
         "FastLane must NOT have proof_hash"
     );
 
-    // Evidence Pack v3 fields
+    // Evidence Pack v4 fields (v0.26.0+)
     assert_eq!(
-        evidence["evidence_version"], 3,
-        "evidence_version must be 3 (v3)"
+        evidence["evidence_version"], 4,
+        "evidence_version must be 4 (v4 compliance extras)"
     );
     assert!(
         evidence["human_summary"].is_string() && !evidence["human_summary"].as_str().unwrap_or("").is_empty(),
@@ -2245,4 +2245,145 @@ async fn session_receipt_status_after_request() {
         let leaves = body["leaves"].as_i64().unwrap_or(0);
         assert!(leaves >= 1, "active session must have ≥1 leaf, got {leaves}");
     }
+}
+
+// ── G13: GET /evidence/{id}/report returns 200 + text/html ───────────────────
+
+#[tokio::test]
+async fn evidence_report_returns_html_for_known_receipt() {
+    let (addr, mock_openai) = spawn_test_proxy().await;
+    mount_openai_chat_mock(&mock_openai).await;
+
+    let client = reqwest::Client::new();
+
+    // First make a FastLane request to produce a receipt
+    let resp = client
+        .post(format!("http://{}/v1/chat/completions", addr))
+        .header("Authorization", "Bearer test-key")
+        .json(&json!({
+            "model": "gpt-5.4-nano",
+            "messages": [{"role": "user", "content": "Q1 2024 aws_spend"}]
+        }))
+        .send()
+        .await
+        .expect("FastLane request failed");
+
+    let body: Value = resp.json().await.expect("response not JSON");
+    let receipt_id = body["evidence"]["receipt_id"]
+        .as_str()
+        .expect("receipt_id must be present in evidence block")
+        .to_owned();
+
+    // Fetch the DPO HTML report
+    let report_resp = client
+        .get(format!("http://{}/evidence/{}/report", addr, receipt_id))
+        .send()
+        .await
+        .expect("GET /evidence/{id}/report failed");
+
+    assert_eq!(
+        report_resp.status(),
+        200,
+        "GET /evidence/{{id}}/report must return 200 for a known receipt"
+    );
+    let content_type = report_resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    assert!(
+        content_type.contains("text/html"),
+        "content-type must be text/html, got: {content_type}"
+    );
+    let html = report_resp.text().await.expect("report body must be text");
+    assert!(
+        html.contains("<!DOCTYPE html>") || html.contains("<html"),
+        "report body must be an HTML document"
+    );
+}
+
+// ── G14: GET /evidence/nonexistent-id/report returns 404 ─────────────────────
+
+#[tokio::test]
+async fn evidence_report_returns_404_for_unknown_receipt() {
+    let (addr, _mock) = spawn_test_proxy().await;
+
+    let resp = reqwest::Client::new()
+        .get(format!("http://{}/evidence/nonexistent-receipt-id/report", addr))
+        .send()
+        .await
+        .expect("GET /evidence/nonexistent/report failed");
+
+    assert_eq!(
+        resp.status(),
+        404,
+        "GET /evidence/nonexistent-id/report must return 404"
+    );
+}
+
+// ── G16: DPO law sentence adapts by controller country ───────────────────────
+
+#[tokio::test]
+async fn evidence_report_dpo_text_adapts_by_country() {
+    // Spawn a proxy with ZEMTIK_CONTROLLER_COUNTRY=CO
+    let mock_openai = MockServer::start().await;
+
+    let mut config = AppConfig::default();
+    config.openai_base_url = mock_openai.uri();
+    config.openai_model = "gpt-5.4-nano".to_owned();
+    config.skip_circuit_validation = true;
+    config.intent_backend = "regex".to_owned();
+    config.openai_api_key = Some("test-key".to_owned());
+    config.client_id = 123;
+    config.cors_origins = vec!["*".to_owned()];
+    config.receipts_db_path = std::path::PathBuf::from(":memory:");
+    config.schema_config = Some(test_schema());
+    config.schema_config_hash = Some("test-schema-hash".to_owned());
+    config.controller_name = Some("Acme Corp".to_owned());
+    config.controller_tax_id = Some("900123456-1".to_owned());
+    config.controller_country = Some("CO".to_owned());
+
+    let app = build_proxy_router(config)
+        .await
+        .expect("build_proxy_router failed");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port");
+    let addr = listener.local_addr().expect("local_addr");
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    mount_openai_chat_mock(&mock_openai).await;
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("http://{}/v1/chat/completions", addr))
+        .header("Authorization", "Bearer test-key")
+        .json(&json!({
+            "model": "gpt-5.4-nano",
+            "messages": [{"role": "user", "content": "Q1 2024 aws_spend"}]
+        }))
+        .send()
+        .await
+        .expect("request failed");
+
+    let body: Value = resp.json().await.expect("not JSON");
+    let receipt_id = body["evidence"]["receipt_id"]
+        .as_str()
+        .expect("receipt_id must be present")
+        .to_owned();
+
+    let report_resp = client
+        .get(format!("http://{}/evidence/{}/report", addr, receipt_id))
+        .send()
+        .await
+        .expect("GET report failed");
+
+    assert_eq!(report_resp.status(), 200);
+    let html = report_resp.text().await.expect("report must be text");
+    assert!(
+        html.contains("Ley 1581") || html.contains("1581"),
+        "CO controller must see Colombian data protection law reference in report, got html len={}",
+        html.len()
+    );
 }

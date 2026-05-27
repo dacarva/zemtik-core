@@ -89,6 +89,10 @@ pub(in crate::proxy) async fn handle_general_lane(
                 manifest_key_id: None,
                 evidence_json: None,
                 llm_provider: Some(llm_provider_rl),
+                pii_categories_json: None,
+                controller_identity_json: None,
+                law_references_json: None,
+                session_id: None,
             }) {
                 eprintln!("[GENERAL_LANE] Warning: failed to write rate-limit receipt {}: {}", receipt_id_rl, e);
             }
@@ -144,6 +148,10 @@ pub(in crate::proxy) async fn handle_general_lane(
             manifest_key_id: None,
             evidence_json: None,
             llm_provider: Some(state.config.llm_provider.clone()),
+            pii_categories_json: None, // populated via update after record_leaf
+            controller_identity_json: None,
+            law_references_json: None,
+            session_id: None, // backfilled after record_leaf
         })
     };
     if let Err(e) = receipt_write_result {
@@ -240,7 +248,8 @@ pub(in crate::proxy) async fn handle_general_lane(
     let resp_status = StatusCode::from_u16(status_u16).unwrap_or(StatusCode::OK);
 
     // Record Merkle leaf for this GeneralLane request.
-    {
+    // Pass anonymized tokens from the vault when anonymizer is active.
+    let recorded_session_id: Option<String> = {
         let resp_bytes = serde_json::to_vec(&resp_body).unwrap_or_default();
         let resp_hash: [u8; 32] = sha2::Sha256::digest(&resp_bytes).into();
         let provider = match state.config.llm_provider.as_str() {
@@ -248,6 +257,9 @@ pub(in crate::proxy) async fn handle_general_lane(
             "gemini" => "gemini",
             _ => "openai",
         };
+        let tokens: Option<Vec<String>> = vault.as_ref().map(|vlt| {
+            vlt.iter().map(|e| e.token.clone()).collect()
+        });
         session::record_leaf(
             &state.session_store,
             &state.session_db,
@@ -256,7 +268,19 @@ pub(in crate::proxy) async fn handle_general_lane(
             &resp_hash,
             provider,
             "general",
-        ).await;
+            tokens,
+        ).await.map(|(_leaf_idx, sid)| sid)
+    };
+    // Backfill session_id into the DB receipt row.
+    if let Some(ref sid) = recorded_session_id {
+        let db_guard = state.receipts_db.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(e) = receipts::update_evidence_json(
+            &db_guard,
+            &receipt_id,
+            &serde_json::json!({"session_id": sid}).to_string(),
+        ) {
+            eprintln!("[GENERAL_LANE] WARN: failed to backfill session_id for receipt {}: {}", receipt_id, e);
+        }
     }
 
     // Extract _zemtik_resolved_model from AnthropicBackend and inject into zemtik_meta.

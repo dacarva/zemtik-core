@@ -1145,3 +1145,19 @@ Design and implement a per-subject erasure workflow for audit records. Challenge
 
 ### ISSUE: SSRF guard — document bypass conditions
 Add explicit documentation and code coverage for: HTTP_PROXY/HTTPS_PROXY env var bypass, custom DNS resolver override, DNS64/NAT64 environments, SNI vs Host mismatch. Currently these bypass conditions are undocumented.
+
+---
+
+## v0.26.0 follow-up — from feat/extensive-evidence-pack eng-review (2026-05-27)
+
+### P2 — Multi-replica SessionStore: session_content_hash requires shared state
+`session.token_set` (HashSet<String>) and `session.leaves` live in process-local RAM. In a multi-replica deployment, FORK 2 tokens from replica A are invisible to replica B's session. Per-replica `session_content_hash` values will differ even for the same logical session. Fix: shared Redis/Valkey session store, or document single-replica-only constraint explicitly. Filed from performance review of feat/extensive-evidence-pack.
+
+### P3 — streaming passthrough gap: sessions do not record leaves for streaming responses
+`text/event-stream` responses bypass the normal response-assembly path. No `record_leaf` call is made for streaming requests — they are silently excluded from Merkle sessions and evidence packs. Not new in v4, but v4's `session_content_hash` makes the gap more visible (streaming PII is not covered). Fix: accumulate streaming chunks, record leaf on stream close.
+
+### P2 — per_category_counts: verify sidecar breakdown in governed mode
+`AuditMeta.per_category_counts` is computed from the local Vault (entity_type field). In MCP governed mode, the sidecar may return entity types not present in entity_hashes.rs (23-entry table). Unmapped types will appear in per_category_counts with their raw sidecar label but no type_hash. Verify this is acceptable or add a fallback "OTHER" bucket.
+
+### P3 — token_set capacity guard for long-lived sessions
+At MAX_AGE=4h and high PII density, `token_set` could grow to ~180MB across 50 concurrent sessions (worst case: 100k unique tokens × 36 bytes × 50 sessions). Add a soft cap (e.g., 50k tokens per session) that stops accumulating and sets `session_content_hash = None` with a WARN log. Prevents unbounded memory growth without blocking requests.

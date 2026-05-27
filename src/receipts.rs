@@ -63,6 +63,15 @@ pub struct Receipt {
     /// LLM provider used for this request. "openai" | "anthropic". Added in v10.
     /// NULL rows from before v10 are read as "openai" via COALESCE.
     pub llm_provider: Option<String>,
+    // --- v12 compliance fields (v0.26.0+) ---
+    /// JSON-serialized Vec<PiiCategoryEntry>. Added in v12.
+    pub pii_categories_json: Option<String>,
+    /// JSON-serialized ControllerIdentity. Added in v12.
+    pub controller_identity_json: Option<String>,
+    /// JSON-serialized Vec<String> law references. Added in v12.
+    pub law_references_json: Option<String>,
+    /// Merkle session UUID — FK-style join to session_receipts.id. Added in v12.
+    pub session_id: Option<String>,
 }
 
 /// Open (or create) the file-based receipts SQLite database at `db_path`.
@@ -256,6 +265,20 @@ pub fn run_migration(conn: &Connection) -> anyhow::Result<()> {
         .context("apply migration v11")?;
     }
 
+    if version < 12 {
+        conn.execute_batch(
+            "BEGIN;
+             ALTER TABLE receipts ADD COLUMN pii_categories_json TEXT;
+             ALTER TABLE receipts ADD COLUMN controller_identity_json TEXT;
+             ALTER TABLE receipts ADD COLUMN law_references_json TEXT;
+             ALTER TABLE receipts ADD COLUMN session_id TEXT DEFAULT NULL;
+             ALTER TABLE session_receipts ADD COLUMN session_content_hash TEXT;
+             PRAGMA user_version = 12;
+             COMMIT;",
+        )
+        .context("apply migration v12")?;
+    }
+
     Ok(())
 }
 
@@ -267,8 +290,9 @@ pub fn insert_receipt(conn: &Connection, r: &Receipt) -> anyhow::Result<()> {
              prompt_hash, request_hash, created_at, engine_used, proof_hash,
              data_exfiltrated, intent_confidence, outgoing_prompt_hash, signing_version,
              actual_row_count, rewrite_method, rewritten_query, manifest_key_id,
-             evidence_json, llm_provider)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+             evidence_json, llm_provider,
+             pii_categories_json, controller_identity_json, law_references_json, session_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
         rusqlite::params![
             r.id,
             r.bundle_path,
@@ -290,6 +314,10 @@ pub fn insert_receipt(conn: &Connection, r: &Receipt) -> anyhow::Result<()> {
             r.manifest_key_id,
             r.evidence_json,
             r.llm_provider,
+            r.pii_categories_json,
+            r.controller_identity_json,
+            r.law_references_json,
+            r.session_id,
         ],
     )
     .with_context(|| format!("insert receipt {}", r.id))?;
@@ -376,7 +404,11 @@ pub fn list_receipts(conn: &Connection, limit: usize) -> anyhow::Result<Vec<Rece
                     rewritten_query,
                     manifest_key_id,
                     evidence_json,
-                    COALESCE(llm_provider, 'openai')
+                    COALESCE(llm_provider, 'openai'),
+                    pii_categories_json,
+                    controller_identity_json,
+                    law_references_json,
+                    session_id
              FROM receipts ORDER BY created_at DESC LIMIT ?1",
         )
         .context("prepare list_receipts")?;
@@ -406,6 +438,10 @@ pub fn list_receipts(conn: &Connection, limit: usize) -> anyhow::Result<Vec<Rece
                 manifest_key_id: row.get(17)?,
                 evidence_json: row.get(18)?,
                 llm_provider: row.get(19)?,
+                pii_categories_json: row.get(20)?,
+                controller_identity_json: row.get(21)?,
+                law_references_json: row.get(22)?,
+                session_id: row.get(23)?,
             })
         })
         .context("query receipts")?;
@@ -431,7 +467,11 @@ pub fn get_receipt(conn: &Connection, id: &str) -> anyhow::Result<Option<Receipt
                     rewritten_query,
                     manifest_key_id,
                     evidence_json,
-                    COALESCE(llm_provider, 'openai')
+                    COALESCE(llm_provider, 'openai'),
+                    pii_categories_json,
+                    controller_identity_json,
+                    law_references_json,
+                    session_id
              FROM receipts WHERE receipt_id = ?1",
         )
         .context("prepare get_receipt")?;
@@ -461,6 +501,10 @@ pub fn get_receipt(conn: &Connection, id: &str) -> anyhow::Result<Option<Receipt
                 manifest_key_id: row.get(17)?,
                 evidence_json: row.get(18)?,
                 llm_provider: row.get(19)?,
+                pii_categories_json: row.get(20)?,
+                controller_identity_json: row.get(21)?,
+                law_references_json: row.get(22)?,
+                session_id: row.get(23)?,
             })
         })
         .context("query receipt")?;

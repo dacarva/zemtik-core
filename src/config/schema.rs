@@ -127,6 +127,13 @@ pub struct TableConfig {
     /// - false → force disable rewriting for this table (fail-secure override)
     #[serde(default)]
     pub query_rewriting: Option<bool>,
+
+    /// Applicable law / regulation references for data in this table.
+    /// Surfaced in EvidencePack v4 and the DPO HTML report.
+    /// E.g. ["GDPR Art.5(1)(b)", "CCPA §1798.100", "Ley 1581 Art.4"].
+    /// Empty vec for unconfigured tables — serde(default) ensures backward compat.
+    #[serde(default)]
+    pub law_references: Vec<String>,
 }
 
 impl Default for TableConfig {
@@ -146,6 +153,7 @@ impl Default for TableConfig {
             skip_client_id_filter: false,
             tunnel_diff_tolerance: None,
             query_rewriting: None,
+            law_references: Vec::new(),
         }
     }
 }

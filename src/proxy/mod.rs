@@ -36,7 +36,7 @@ use lanes::general::handle_general_lane;
 mod ui;
 
 mod handlers;
-use handlers::{handle_verify, handle_receipts_list, handle_models, handle_health, handle_passthrough, handle_public_key, handle_anonymize_preview, handle_messages};
+use handlers::{handle_verify, handle_receipts_list, handle_models, handle_health, handle_passthrough, handle_public_key, handle_anonymize_preview, handle_messages, handle_evidence_report};
 
 pub(crate) mod session;
 
@@ -412,6 +412,7 @@ async fn build_proxy_router_with_state(config: AppConfig) -> anyhow::Result<(Rou
             .route("/v1/anonymize/preview", post(handle_anonymize_preview))
             .route("/receipts", get(handle_receipts_list))
             .route("/verify/{id}", get(handle_verify))
+            .route("/evidence/{id}/report", get(handle_evidence_report))
             .route("/receipt/status", get(session::handle_receipt_status))
             .route("/receipt/latest", get(session::handle_receipt_latest))
             .route("/{*path}", any(handle_passthrough)),
@@ -426,6 +427,7 @@ async fn build_proxy_router_with_state(config: AppConfig) -> anyhow::Result<(Rou
             .route("/tunnel/summary", get(crate::tunnel::handle_summary))
             .route("/receipts", get(handle_receipts_list))
             .route("/verify/{id}", get(handle_verify))
+            .route("/evidence/{id}/report", get(handle_evidence_report))
             .route("/receipt/status", get(session::handle_receipt_status))
             .route("/receipt/latest", get(session::handle_receipt_latest))
             .route("/{*path}", any(crate::tunnel::handle_tunnel_passthrough)),

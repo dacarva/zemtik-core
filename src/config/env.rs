@@ -5,6 +5,7 @@ use anyhow::Context;
 use serde::Deserialize;
 
 use super::{expand_tilde, load_schema_config, SchemaConfig};
+use crate::types::ControllerIdentity;
 
 // ---------------------------------------------------------------------------
 // ZemtikMode — standard proxy or transparent tunnel mode
@@ -268,6 +269,21 @@ pub struct AppConfig {
     /// Required hard startup error when ZEMTIK_LLM_PROVIDER=anthropic or gemini. Env: ZEMTIK_PROXY_API_KEY.
     /// Also gates GET /v1/models when set.
     pub proxy_api_key: Option<String>,
+
+    // --- Controller identity (v4, v0.26.0+) ---
+
+    /// Data controller name (legal entity). Env: ZEMTIK_CONTROLLER_NAME.
+    /// Optional — WARN at startup if only some of the 3 controller vars are set.
+    #[serde(skip)]
+    pub controller_name: Option<String>,
+    /// Data controller tax / registration ID. Env: ZEMTIK_CONTROLLER_TAX_ID.
+    #[serde(skip)]
+    pub controller_tax_id: Option<String>,
+    /// Data controller country code (ISO 3166-1 alpha-2 or common name, e.g. "CO", "EU").
+    /// Used to adapt jurisdiction-specific text in the DPO HTML report.
+    /// Env: ZEMTIK_CONTROLLER_COUNTRY.
+    #[serde(skip)]
+    pub controller_country: Option<String>,
 }
 
 impl AppConfig {
@@ -278,6 +294,23 @@ impl AppConfig {
         self.db_backend == "supabase"
             && self.supabase_url.is_some()
             && self.supabase_service_key.is_some()
+    }
+
+    /// Build a `ControllerIdentity` from the ZEMTIK_CONTROLLER_* env vars.
+    /// Returns `None` unless all three fields are set and non-empty.
+    pub fn controller_identity(&self) -> Option<ControllerIdentity> {
+        match (&self.controller_name, &self.controller_tax_id, &self.controller_country) {
+            (Some(name), Some(tax_id), Some(country))
+                if !name.is_empty() && !tax_id.is_empty() && !country.is_empty() =>
+            {
+                Some(ControllerIdentity {
+                    name: name.clone(),
+                    tax_id: tax_id.clone(),
+                    country: country.clone(),
+                })
+            }
+            _ => None,
+        }
     }
 }
 
@@ -353,6 +386,9 @@ impl Default for AppConfig {
             gemini_model: "gemini-2.5-flash".to_owned(),
             gemini_base_url: "https://generativelanguage.googleapis.com/v1beta/openai".to_owned(),
             proxy_api_key: None,
+            controller_name: None,
+            controller_tax_id: None,
+            controller_country: None,
         }
     }
 }
@@ -883,6 +919,40 @@ pub fn load_from_sources(
         let trimmed = v.trim();
         if !trimmed.is_empty() {
             config.proxy_api_key = Some(trimmed.to_owned());
+        }
+    }
+
+    // Controller identity env vars (v4, v0.26.0+)
+    if let Some(v) = env.get("ZEMTIK_CONTROLLER_NAME") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            config.controller_name = Some(trimmed.to_owned());
+        }
+    }
+    if let Some(v) = env.get("ZEMTIK_CONTROLLER_TAX_ID") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            config.controller_tax_id = Some(trimmed.to_owned());
+        }
+    }
+    if let Some(v) = env.get("ZEMTIK_CONTROLLER_COUNTRY") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            config.controller_country = Some(trimmed.to_owned());
+        }
+    }
+    // Partial-set warning: all 3 or none; 1-2 set is likely a misconfiguration.
+    {
+        let set_count = [&config.controller_name, &config.controller_tax_id, &config.controller_country]
+            .iter()
+            .filter(|v| v.is_some())
+            .count();
+        if set_count > 0 && set_count < 3 {
+            eprintln!(
+                "[WARN] Only {}/3 ZEMTIK_CONTROLLER_* vars set (NAME/TAX_ID/COUNTRY). \
+                 ControllerIdentity will not be included in EvidencePack. Set all three.",
+                set_count
+            );
         }
     }
 

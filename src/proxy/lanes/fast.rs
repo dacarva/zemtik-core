@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::anonymizer::Vault;
-use crate::types::{EngineResult, FastLaneResult, IntentResult};
+use crate::types::{ComplianceExtras, EngineResult, FastLaneResult, IntentResult};
 use crate::{db, engine_fast, evidence, receipts};
 use super::super::{session, state::ProxyState};
 use super::super::ProxyError;
@@ -193,6 +193,13 @@ pub(in crate::proxy) async fn handle_fast_lane(
         table_config.agg_fn.as_str(),
         fl.row_count,
     );
+    let extras = ComplianceExtras {
+        pii_category_breakdown: None, // FastLane: no per-request anonymizer breakdown
+        controller_identity: state.config.controller_identity(),
+        law_references: table_config.law_references.clone(),
+        session_id: None,             // filled in after record_leaf below
+        session_content_hash: None,   // FastLane passes None tokens → no hash
+    };
     let ev = evidence::build_evidence_pack(
         &receipt_id,
         "fast_lane",
@@ -209,6 +216,7 @@ pub(in crate::proxy) async fn handle_fast_lane(
         human_summary,
         checks_performed,
         state.config.llm_provider.clone(),
+        extras,
     );
 
     // Insert receipt — lock synchronously, never hold std::sync::MutexGuard across .await
@@ -245,6 +253,16 @@ pub(in crate::proxy) async fn handle_fast_lane(
                     }
                 },
                 llm_provider: Some(state.config.llm_provider.clone()),
+                pii_categories_json: None,
+                controller_identity_json: ev.controller_identity.as_ref().and_then(|c| {
+                    serde_json::to_string(c).ok()
+                }),
+                law_references_json: if ev.law_references.is_empty() {
+                    None
+                } else {
+                    serde_json::to_string(&ev.law_references).ok()
+                },
+                session_id: None, // backfilled after record_leaf
             },
         ) {
             eprintln!("[WARN] FastLane: failed to write audit receipt {}: {}", receipt_id, e);
@@ -323,6 +341,7 @@ pub(in crate::proxy) async fn build_fast_lane_response(
         .map_err(ProxyError::Internal)?;
 
     // Record Merkle leaf for this FastLane request.
+    // FastLane passes None tokens — no PII anonymization on this lane.
     {
         let resp_bytes = serde_json::to_vec(&resp_body).unwrap_or_default();
         let resp_hash: [u8; 32] = Sha256::digest(&resp_bytes).into();
@@ -331,7 +350,7 @@ pub(in crate::proxy) async fn build_fast_lane_response(
             "gemini" => "gemini",
             _ => "openai",
         };
-        session::record_leaf(
+        if let Some((_leaf_idx, session_id_str)) = session::record_leaf(
             &state.session_store,
             &state.session_db,
             store_key,
@@ -339,7 +358,22 @@ pub(in crate::proxy) async fn build_fast_lane_response(
             &resp_hash,
             provider,
             "fast",
-        ).await;
+            None, // FastLane: no anonymized tokens
+        ).await {
+            // Backfill session_id into the evidence_json DB column.
+            // ev is &EvidencePack — serialize a patched copy using serde_json merge.
+            let db_guard = state.receipts_db.lock().unwrap_or_else(|e| e.into_inner());
+            if let Ok(mut json_val) = serde_json::to_value(ev) {
+                if let Some(obj) = json_val.as_object_mut() {
+                    obj.insert("session_id".to_owned(), serde_json::Value::String(session_id_str));
+                }
+                if let Ok(json_str) = serde_json::to_string(&json_val) {
+                    if let Err(e) = receipts::update_evidence_json(&db_guard, receipt_id, &json_str) {
+                        eprintln!("[WARN] FastLane: failed to backfill session_id in evidence_json: {}", e);
+                    }
+                }
+            }
+        }
     }
 
     // Strip _zemtik_resolved_model from resp_body; inject into zemtik_meta after it exists (D7).

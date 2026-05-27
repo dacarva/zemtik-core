@@ -1,5 +1,5 @@
 use zemtik::evidence::{build_evidence_pack, evidence_summary};
-use zemtik::types::EvidencePack;
+use zemtik::types::{ComplianceExtras, EvidencePack};
 
 fn make_ev(hash: Option<String>) -> EvidencePack {
     let (human_summary, checks_performed) =
@@ -20,6 +20,7 @@ fn make_ev(hash: Option<String>) -> EvidencePack {
         human_summary,
         checks_performed,
         "openai".to_owned(),
+        ComplianceExtras::default(),
     )
 }
 
@@ -74,10 +75,11 @@ fn test_fast_lane_human_summary_non_empty() {
 
 /// ZkSlowLane was removed in v0.25.0 — evidence_summary only accepts "fast_lane".
 /// This test confirms the fast_lane variant produces Ed25519 checks (not BabyJubJub).
+/// v0.26.0 bumped evidence_version to 4 for compliance extras (EvidencePack v4).
 #[test]
-fn test_evidence_version_is_3() {
+fn test_evidence_version_is_4() {
     let ev = make_ev(None);
-    assert_eq!(ev.evidence_version, 3, "v0.25.0 packs must use evidence_version=3 (Ed25519)");
+    assert_eq!(ev.evidence_version, 4, "v0.26.0 packs must use evidence_version=4 (compliance extras)");
 }
 
 #[test]
@@ -117,4 +119,49 @@ fn test_evidence_version_backward_compat_default() {
         pack.evidence_version, 2,
         "legacy pack without evidence_version field must default to 2"
     );
+}
+
+// ── G11: v3 JSON (no compliance extras) deserializes with all new fields defaulting ──
+
+#[test]
+fn test_v3_json_deserializes_with_compliance_defaults() {
+    let json = r#"{
+        "receipt_id": "v3-id",
+        "engine_used": "fast_lane",
+        "aggregate": 500,
+        "row_count": 5,
+        "attestation_hash": "abc",
+        "proof_hash": null,
+        "key_id": "k",
+        "schema_config_hash": "s",
+        "timestamp": "2026-01-01T00:00:00Z",
+        "zemtik_confidence": null,
+        "outgoing_prompt_hash": null,
+        "data_exfiltrated": 0,
+        "privacy_model": "architectural_isolation",
+        "human_summary": "v3 receipt",
+        "checks_performed": ["ed25519_attestation"],
+        "llm_provider": "openai",
+        "evidence_version": 3
+    }"#;
+    let pack: EvidencePack = serde_json::from_str(json).expect("deserialize v3 pack");
+    assert_eq!(pack.evidence_version, 3);
+    assert!(pack.pii_category_breakdown.is_none(), "pii_category_breakdown must default to None");
+    assert!(pack.controller_identity.is_none(), "controller_identity must default to None");
+    assert!(pack.law_references.is_empty(), "law_references must default to empty vec");
+    assert!(pack.session_id.is_none(), "session_id must default to None");
+    assert!(pack.session_content_hash.is_none(), "session_content_hash must default to None");
+}
+
+// ── G12: EvidencePack implements Clone + Debug ────────────────────────────────
+
+#[test]
+fn test_evidence_pack_clone_and_debug() {
+    let ev = make_ev(Some("sha256:deadbeef".to_owned()));
+    let cloned = ev.clone();
+    assert_eq!(ev.receipt_id, cloned.receipt_id, "clone must preserve receipt_id");
+    assert_eq!(ev.evidence_version, cloned.evidence_version, "clone must preserve evidence_version");
+    // Debug format must not panic
+    let debug_str = format!("{:?}", ev);
+    assert!(debug_str.contains("EvidencePack"), "Debug output must mention struct name");
 }

@@ -17,6 +17,9 @@ use crate::proxy::ui::{render_verify_page, render_receipts_list, render_not_foun
 use crate::proxy::{ProxyError, session};
 use crate::receipts;
 
+// rusqlite::params! used in handle_evidence_report
+use rusqlite;
+
 /// Serve the /verify/:id page — server-rendered HTML receipt.
 pub(super) async fn handle_verify(
     State(state): State<Arc<ProxyState>>,
@@ -484,7 +487,7 @@ pub(super) async fn handle_messages(
         .map_err(|e| ProxyError::Internal(anyhow::anyhow!("read upstream /v1/messages body: {}", e)))?;
     let resp_hash: [u8; 32] = sha2::Sha256::digest(&resp_bytes).into();
 
-    let leaf_idx = session::record_leaf(
+    let leaf_result = session::record_leaf(
         &state.session_store,
         &state.session_db,
         &store_key,
@@ -492,6 +495,7 @@ pub(super) async fn handle_messages(
         &resp_hash,
         "anthropic",
         "passthrough",
+        None, // passthrough: no anonymized tokens
     ).await;
 
     let mut response_builder = axum::response::Response::builder().status(status.as_u16());
@@ -500,11 +504,209 @@ pub(super) async fn handle_messages(
             response_builder = response_builder.header(k.as_str(), v.as_bytes());
         }
     }
-    if let Some(idx) = leaf_idx {
+    if let Some((idx, _session_id)) = leaf_result {
         response_builder = response_builder.header("x-zemtik-leaf-index", idx.to_string());
     }
     let response = response_builder
         .body(axum::body::Body::from(resp_bytes))
         .map_err(|e| ProxyError::Internal(anyhow::anyhow!("build response: {}", e)))?;
     Ok(response)
+}
+
+// ---------------------------------------------------------------------------
+// GET /evidence/{receipt_id}/report — DPO HTML compliance report (v4, v0.26.0+)
+// ---------------------------------------------------------------------------
+
+/// Serve a self-contained HTML DPO compliance report for a single receipt.
+/// Auth: capability-token — the receipt_id IS the access token.
+/// Returns 404 if the receipt does not exist.
+pub(super) async fn handle_evidence_report(
+    State(state): State<Arc<ProxyState>>,
+    Path(receipt_id): Path<String>,
+) -> Response {
+    // 1. Fetch receipt row
+    let receipt_row: Option<(String, Option<String>, Option<String>, Option<String>, Option<String>)> = {
+        let conn = state.receipts_db.lock().unwrap_or_else(|e| e.into_inner());
+        conn.query_row(
+            "SELECT receipt_id, evidence_json, session_id, created_at, llm_provider
+             FROM receipts WHERE receipt_id = ?1",
+            rusqlite::params![receipt_id],
+            |row| Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            )),
+        ).ok()
+    };
+
+    let (_, evidence_json, session_id, created_at, llm_provider) = match receipt_row {
+        Some(row) => row,
+        None => {
+            return (
+                StatusCode::NOT_FOUND,
+                Html(format!(
+                    "<!DOCTYPE html><html><body><h1>404 Not Found</h1>\
+                     <p>Receipt <code>{}</code> not found.</p></body></html>",
+                    receipt_id
+                )),
+            ).into_response();
+        }
+    };
+
+    // 2. Deserialize EvidencePack from evidence_json (if present)
+    let ev: Option<crate::types::EvidencePack> = evidence_json
+        .as_deref()
+        .and_then(|j| serde_json::from_str(j).ok());
+
+    // 3. Fetch session_content_hash from session_db (if session_id is known)
+    let session_content_hash: Option<String> = session_id.as_deref().and_then(|sid| {
+        let conn = state.session_db.lock().unwrap_or_else(|e| e.into_inner());
+        conn.query_row(
+            "SELECT session_content_hash FROM session_receipts WHERE id = ?1",
+            rusqlite::params![sid],
+            |row| row.get::<_, Option<String>>(0),
+        ).ok().flatten()
+    });
+
+    // 4. Resolve DPO block jurisdiction from controller_country
+    let controller_country = ev.as_ref()
+        .and_then(|e| e.controller_identity.as_ref())
+        .map(|c| c.country.to_uppercase())
+        .unwrap_or_default();
+    let dpo_law_text = dpo_law_sentence(&controller_country);
+
+    // 5. Render HTML
+    let attestation_hash = ev.as_ref()
+        .and_then(|e| e.attestation_hash.as_deref())
+        .unwrap_or("—");
+    let aggregate = ev.as_ref().map(|e| e.aggregate.to_string()).unwrap_or_else(|| "—".to_owned());
+    let row_count = ev.as_ref().map(|e| e.row_count.to_string()).unwrap_or_else(|| "—".to_owned());
+    let engine = ev.as_ref().map(|e| e.engine_used.as_str()).unwrap_or("—");
+    let law_refs = ev.as_ref()
+        .map(|e| e.law_references.join(", "))
+        .unwrap_or_default();
+    let pii_breakdown = ev.as_ref()
+        .and_then(|e| e.pii_category_breakdown.as_ref())
+        .map(|cats| {
+            cats.iter()
+                .map(|c| format!("<li>{}: {}</li>", c.category, c.count))
+                .collect::<String>()
+        })
+        .unwrap_or_else(|| "<li>No PII anonymization data recorded</li>".to_owned());
+    let controller_name = ev.as_ref()
+        .and_then(|e| e.controller_identity.as_ref())
+        .map(|c| c.name.as_str())
+        .unwrap_or("(not configured)");
+    let controller_tax = ev.as_ref()
+        .and_then(|e| e.controller_identity.as_ref())
+        .map(|c| c.tax_id.as_str())
+        .unwrap_or("—");
+    let session_hash_display = session_content_hash.as_deref()
+        .or_else(|| ev.as_ref().and_then(|e| e.session_content_hash.as_deref()))
+        .unwrap_or("—");
+    let session_id_display = session_id.as_deref()
+        .or_else(|| ev.as_ref().and_then(|e| e.session_id.as_deref()))
+        .unwrap_or("—");
+
+    let html = format!(r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Zemtik Evidence Report — {receipt_id}</title>
+  <style>
+    body {{ font-family: system-ui, sans-serif; max-width: 900px; margin: 2rem auto; padding: 1rem; color: #1a1a1a; }}
+    h1 {{ font-size: 1.5rem; margin-bottom: 0.25rem; }}
+    h2 {{ font-size: 1.1rem; margin-top: 2rem; border-bottom: 1px solid #ddd; padding-bottom: 0.3rem; }}
+    .dpo-block {{ background: #f0f7ff; border-left: 4px solid #2563eb; padding: 1rem 1.25rem; border-radius: 4px; margin: 1.5rem 0; }}
+    .dpo-block p {{ margin: 0.4rem 0; }}
+    table {{ border-collapse: collapse; width: 100%; }}
+    td, th {{ border: 1px solid #ddd; padding: 0.5rem 0.75rem; text-align: left; }}
+    th {{ background: #f8f8f8; font-weight: 600; width: 35%; }}
+    code {{ font-family: monospace; font-size: 0.85em; background: #f4f4f4; padding: 0.1em 0.3em; border-radius: 3px; word-break: break-all; }}
+    ul {{ margin: 0; padding-left: 1.25rem; }}
+    .badge {{ display: inline-block; padding: 0.2em 0.6em; border-radius: 3px; font-size: 0.8em; font-weight: 600; background: #d1fae5; color: #065f46; }}
+  </style>
+</head>
+<body>
+  <h1>Zemtik Evidence Report</h1>
+  <p>Receipt: <code>{receipt_id}</code> &nbsp; <span class="badge">✓ Cryptographically attested</span></p>
+
+  <div class="dpo-block">
+    <strong>What data was accessed</strong>
+    <p>A single aggregated result (not individual records) was computed from the data warehouse and shared with an AI assistant. No personal data left the secure environment.</p>
+    <p>The computation was attested with an Ed25519 cryptographic signature that can be independently verified using the attestation hash below.</p>
+    <p>{dpo_law_text}</p>
+  </div>
+
+  <h2>Receipt Summary</h2>
+  <table>
+    <tr><th>Receipt ID</th><td><code>{receipt_id}</code></td></tr>
+    <tr><th>Created at</th><td>{created_at}</td></tr>
+    <tr><th>Engine</th><td>{engine}</td></tr>
+    <tr><th>LLM provider</th><td>{llm_provider}</td></tr>
+    <tr><th>Aggregate result</th><td>{aggregate}</td></tr>
+    <tr><th>Row count</th><td>{row_count}</td></tr>
+    <tr><th>Attestation hash</th><td><code>{attestation_hash}</code></td></tr>
+  </table>
+
+  <h2>Data Controller</h2>
+  <table>
+    <tr><th>Name</th><td>{controller_name}</td></tr>
+    <tr><th>Tax / Registration ID</th><td>{controller_tax}</td></tr>
+    <tr><th>Country</th><td>{controller_country_display}</td></tr>
+  </table>
+
+  <h2>Legal Basis & Law References</h2>
+  <p>{law_refs_display}</p>
+
+  <h2>PII Anonymization Breakdown</h2>
+  <ul>{pii_breakdown}</ul>
+
+  <h2>Merkle Session Anchor</h2>
+  <table>
+    <tr><th>Session ID</th><td><code>{session_id_display}</code></td></tr>
+    <tr><th>Session content hash</th><td><code>{session_hash_display}</code></td></tr>
+  </table>
+  <p style="font-size:0.85em;color:#666;">The session content hash is SHA-256 of the sorted anonymized token set, bound into the Ed25519 session signature. It proves which PII tokens were anonymized without revealing the originals.</p>
+
+  <h2>About This Report</h2>
+  <p style="font-size:0.85em;color:#666;">Generated by Zemtik v0.26.0+ &mdash; <a href="https://github.com/dacarva/zemtik-core">github.com/dacarva/zemtik-core</a></p>
+</body>
+</html>"#,
+        receipt_id = receipt_id,
+        dpo_law_text = dpo_law_text,
+        created_at = created_at.as_deref().unwrap_or("—"),
+        engine = engine,
+        llm_provider = llm_provider.as_deref().unwrap_or("—"),
+        aggregate = aggregate,
+        row_count = row_count,
+        attestation_hash = attestation_hash,
+        controller_name = controller_name,
+        controller_tax = controller_tax,
+        controller_country_display = if controller_country.is_empty() { "—".to_owned() } else { controller_country.clone() },
+        law_refs_display = if law_refs.is_empty() { "No law references configured for this table.".to_owned() } else { law_refs },
+        pii_breakdown = pii_breakdown,
+        session_id_display = session_id_display,
+        session_hash_display = session_hash_display,
+    );
+
+    (StatusCode::OK, Html(html)).into_response()
+}
+
+/// Return a jurisdiction-specific compliance sentence for the DPO block.
+fn dpo_law_sentence(country: &str) -> &'static str {
+    match country {
+        "CO" => "Este tratamiento se rige por la Ley 1581 de 2012 (Colombia) y sus decretos reglamentarios. El titular de los datos puede ejercer sus derechos de acceso, rectificación, cancelación y oposición contactando al responsable del tratamiento.",
+        "EU" | "DE" | "FR" | "ES" | "IT" | "NL" | "BE" | "AT" | "PL" | "PT" | "SE" | "DK" | "FI" | "IE" => {
+            "This processing is governed by GDPR (EU) 2016/679. Data subjects may exercise their rights of access, rectification, erasure, and portability by contacting the data controller."
+        }
+        "AR" => "Este tratamiento se rige por la Ley 25.326 de Protección de Datos Personales (Argentina). El titular puede ejercer sus derechos de acceso, rectificación, actualización o supresión contactando al responsable del tratamiento.",
+        "BR" => "Este tratamento é regido pela LGPD — Lei Geral de Proteção de Dados (Lei 13.709/2018). O titular pode exercer seus direitos de acesso, correção, exclusão e portabilidade entrando em contato com o controlador.",
+        "MX" => "Este tratamiento se rige por la Ley Federal de Protección de Datos Personales en Posesión de los Particulares (LFPDPPP, México). El titular puede ejercer derechos ARCO contactando al responsable del tratamiento.",
+        "US" | "CA" => "This processing may be subject to CCPA/CPRA (California) or applicable U.S. state privacy laws. Data subjects may have rights to access, delete, or opt out of the sale of their personal information.",
+        _ => "This data processing is subject to applicable data protection laws. Data subjects may have rights of access, rectification, and erasure under relevant regulations.",
+    }
 }

@@ -148,8 +148,52 @@ fn default_llm_provider() -> String {
     "openai".to_owned()
 }
 
+// ---------------------------------------------------------------------------
+// Compliance types (v4, v0.26.0+)
+// ---------------------------------------------------------------------------
+
+/// One row in the PII category breakdown — how many tokens of a given entity
+/// type were anonymized in this request.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PiiCategoryEntry {
+    /// Entity type label (e.g. "PERSON", "ORG", "CO_NIT"). Machine-stable.
+    pub category: String,
+    /// Number of distinct anonymized tokens of this type.
+    pub count: usize,
+}
+
+/// Data controller identity — populated from ZEMTIK_CONTROLLER_* env vars.
+/// Required for GDPR Art. 13/14 disclosures.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ControllerIdentity {
+    pub name: String,
+    pub tax_id: String,
+    pub country: String,
+}
+
+/// Compliance-grade extras bundled into EvidencePack v4.
+/// Wraps all 5 new fields to avoid expanding build_evidence_pack beyond 16 args.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ComplianceExtras {
+    /// Per-entity-type anonymization counts for this request.
+    /// None when anonymizer is disabled or general_lane without anonymizer.
+    pub pii_category_breakdown: Option<Vec<PiiCategoryEntry>>,
+    /// Data controller identity from ZEMTIK_CONTROLLER_* env vars.
+    /// None when env vars are not configured.
+    pub controller_identity: Option<ControllerIdentity>,
+    /// Applicable law references for the queried table (from schema_config.json).
+    /// E.g. ["GDPR Art.5", "CCPA §1798.100"]. Empty for unconfigured tables.
+    pub law_references: Vec<String>,
+    /// Merkle session UUID — links this receipt to a signed session receipt.
+    /// None for pre-v4 receipts or FastLane requests before close_and_sign.
+    pub session_id: Option<String>,
+    /// SHA-256(sorted anonymized tokens) committed into the Merkle session sig.
+    /// None when no tokens were accumulated for this session (anonymizer off).
+    pub session_content_hash: Option<String>,
+}
+
 /// Evidence pack produced by both engines — serialized into the LLM response.
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvidencePack {
     pub engine_used: String,
     /// Legacy field — always None since v0.25.0 (ZK SlowLane removed); retained for DB compat.
@@ -192,10 +236,26 @@ pub struct EvidencePack {
     pub llm_provider: String,
     /// Evidence pack schema version.
     /// 1 = legacy pre-structured packs, 2 = BabyJubJub attestation (v0.7–v0.24),
-    /// 3 = Ed25519 attestation (v0.25.0+).
+    /// 3 = Ed25519 attestation (v0.25.0+), 4 = compliance extras + DPO report (v0.26.0+).
     /// Defaults to 2 for old JSON without this field.
     #[serde(default = "default_evidence_version")]
     pub evidence_version: u8,
+    // ---- v4 compliance fields (all serde(default) for backward compat) ----
+    /// Per-entity-type anonymization counts (v4+). None for pre-v4 or unanonymized rows.
+    #[serde(default)]
+    pub pii_category_breakdown: Option<Vec<PiiCategoryEntry>>,
+    /// Data controller identity (v4+). None when ZEMTIK_CONTROLLER_* not configured.
+    #[serde(default)]
+    pub controller_identity: Option<ControllerIdentity>,
+    /// Applicable law references for the queried table (v4+). Empty for pre-v4 rows.
+    #[serde(default)]
+    pub law_references: Vec<String>,
+    /// Merkle session UUID — links this receipt to session_receipts (v4+).
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// SHA-256(sorted anonymized tokens) from the Merkle session (v4+).
+    #[serde(default)]
+    pub session_content_hash: Option<String>,
 }
 
 fn default_evidence_version() -> u8 {

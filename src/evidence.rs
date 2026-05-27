@@ -1,4 +1,4 @@
-use crate::types::EvidencePack;
+use crate::types::{ComplianceExtras, EvidencePack};
 
 const CHECK_INTENT: &str = "intent_classification";
 const CHECK_SCHEMA_SENS: &str = "schema_sensitivity_check";
@@ -45,6 +45,7 @@ pub fn evidence_summary(
 /// `proof_hash` retained in schema for DB compat with legacy ZK SlowLane rows.
 /// `outgoing_prompt_hash`: SHA-256 of the JSON payload sent to the LLM (Rust-layer commitment).
 /// `human_summary` and `checks_performed`: call `evidence_summary` first and pass the results.
+/// `extras`: compliance fields (v4+). Pass `ComplianceExtras::default()` for CLI pipeline.
 #[allow(clippy::too_many_arguments)]
 pub fn build_evidence_pack(
     receipt_id: &str,
@@ -62,6 +63,7 @@ pub fn build_evidence_pack(
     human_summary: String,
     checks_performed: Vec<String>,
     llm_provider: String,
+    extras: ComplianceExtras,
 ) -> EvidencePack {
     EvidencePack {
         engine_used: engine_used.to_owned(),
@@ -81,6 +83,11 @@ pub fn build_evidence_pack(
         human_summary,
         checks_performed,
         llm_provider,
-        evidence_version: 3,
+        evidence_version: 4,
+        pii_category_breakdown: extras.pii_category_breakdown,
+        controller_identity: extras.controller_identity,
+        law_references: extras.law_references,
+        session_id: extras.session_id,
+        session_content_hash: extras.session_content_hash,
     }
 }
