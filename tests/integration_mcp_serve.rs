@@ -564,8 +564,10 @@ async fn test_analyze_writes_audit_record() {
     let has_error = body.get("error").is_some();
     assert!(has_result || has_error, "expected a JSON-RPC response, got: {}", body);
     if has_result && !has_error {
-        // Give FORK 2 up to 500ms to write the audit record.
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        // Give FORK 2 up to 1500ms to write the audit record.
+        // FORK2_TIMEOUT = 1s; allow 50% headroom for spawn_blocking thread-pool
+        // scheduling under CI load (500ms was too tight on slow runners).
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
 
         let db_path = dir.path().join("mcp_audit.db");
         let records = zemtik::mcp_proxy::list_mcp_audit_records(&db_path, 100)
