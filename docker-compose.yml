@@ -131,6 +131,10 @@ services:
       - ZEMTIK_OPENAI_MODEL=${ZEMTIK_OPENAI_MODEL:-gpt-5.4-nano}
       # Client ID used for DB filtering (default demo dataset uses 123).
       - ZEMTIK_CLIENT_ID=${ZEMTIK_CLIENT_ID:-123}
+      # Data controller identity — shown in DPO evidence reports.
+      - ZEMTIK_CONTROLLER_NAME=${ZEMTIK_CONTROLLER_NAME:-}
+      - ZEMTIK_CONTROLLER_TAX_ID=${ZEMTIK_CONTROLLER_TAX_ID:-}
+      - ZEMTIK_CONTROLLER_COUNTRY=${ZEMTIK_CONTROLLER_COUNTRY:-}
       # CORS: allow all origins for demo. Restrict in production.
       - ZEMTIK_CORS_ORIGINS=*
       # General Passthrough: forward non-data queries to OpenAI instead of returning 400.

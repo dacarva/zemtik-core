@@ -1151,3 +1151,23 @@ async fn zemtik_mode_invalid_in_tunnel_mode_returns_400() {
     );
 }
 
+
+
+// ── G15: GET /evidence/nonexistent-id/report returns 404 in tunnel mode ──────
+
+#[tokio::test]
+async fn evidence_report_returns_404_for_unknown_receipt_in_tunnel_mode() {
+    let (addr, _mock_openai) = spawn_tunnel_proxy().await;
+
+    let resp = reqwest::Client::new()
+        .get(format!("http://{}/evidence/nonexistent-tunnel-receipt/report", addr))
+        .send()
+        .await
+        .expect("GET /evidence/nonexistent/report in tunnel mode failed");
+
+    assert_eq!(
+        resp.status(),
+        404,
+        "GET /evidence/nonexistent-id/report must return 404 in tunnel mode"
+    );
+}

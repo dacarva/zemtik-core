@@ -45,6 +45,11 @@ fn sample_receipt(id: &str) -> Receipt {
         manifest_key_id: None,
         evidence_json: None,
         llm_provider: None,
+        // v12 compliance fields
+        pii_categories_json: None,
+        controller_identity_json: None,
+        law_references_json: None,
+        session_id: None,
     }
 }
 
@@ -98,7 +103,7 @@ fn test_migration_on_fresh_db() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 11, "expected migration to reach version 11");
+    assert_eq!(version, 12, "expected migration to reach version 12");
 }
 
 #[test]
@@ -108,7 +113,7 @@ fn test_migration_idempotent() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 11, "migration should be idempotent at version 11");
+    assert_eq!(version, 12, "migration should be idempotent at version 12");
 }
 
 #[test]
@@ -155,7 +160,7 @@ fn test_migration_v2_to_v3() {
     let version_after: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version_after, 11, "v2→v11 migration must bump to version 11");
+    assert_eq!(version_after, 12, "v2→v12 migration must bump to version 12");
 
     // Verify the column exists
     let col_count: i64 = conn
@@ -220,7 +225,7 @@ fn test_migration_v4_to_v5() {
     let version_after: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version_after, 11, "v4→v11 migration must bump to version 11");
+    assert_eq!(version_after, 12, "v4→v12 migration must bump to version 12");
 
     // Regression: ISSUE-001 — actual_row_count column missing after v4→v5 migration
     // Found by /qa on 2026-04-07
@@ -407,7 +412,7 @@ fn test_migration_v5_to_v6_adds_rewrite_columns() {
     let version_after: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version_after, 11, "v5→v11 migration must bump to version 11");
+    assert_eq!(version_after, 12, "v5→v12 migration must bump to version 12");
 
     for col in &["rewrite_method", "rewritten_query"] {
         let count: i64 = conn
@@ -467,7 +472,7 @@ fn test_migration_v6_to_v7_adds_index() {
     let version_after: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version_after, 11, "v6→v11 migration must bump to version 11");
+    assert_eq!(version_after, 12, "v6→v12 migration must bump to version 12");
 
     let idx_count: i64 = conn
         .query_row(
@@ -627,7 +632,7 @@ fn test_migration_v8_to_v9_adds_evidence_json_column() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 11, "v8→v11 migration must bump to version 11");
+    assert_eq!(version, 12, "v8→v12 migration must bump to version 12");
 
     let col_count: i64 = conn
         .query_row(
@@ -679,7 +684,7 @@ fn test_migration_v9_to_v10_adds_llm_provider_column() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 11, "v9→v11 migration must bump to version 11");
+    assert_eq!(version, 12, "v9→v12 migration must bump to version 12");
 
     let col_count: i64 = conn
         .query_row(
@@ -730,7 +735,7 @@ fn test_v11_migration_creates_session_tables() {
 
     // Verify user_version = 11.
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(version, 11, "v11 migration must set user_version=11");
+    assert_eq!(version, 12, "v12 migration must set user_version=12");
 }
 
 #[test]
@@ -799,4 +804,150 @@ fn test_write_session_receipt_direct() {
     ).unwrap();
     assert_eq!(leaf_count, 3);
     assert_eq!(merkle_root, "abcdef");
+}
+
+// ── G6: v12 migration on a v11 DB adds the 5 new columns ─────────────────────
+
+#[test]
+fn test_v12_migration_adds_compliance_columns() {
+    // Simulate a v11 database (session_receipts + session_leaves created; no compliance columns)
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS receipts (
+            receipt_id   TEXT PRIMARY KEY,
+            bundle_path  TEXT NOT NULL,
+            proof_status TEXT NOT NULL,
+            circuit_hash TEXT NOT NULL,
+            bb_version   TEXT NOT NULL,
+            prompt_hash  TEXT NOT NULL,
+            request_hash TEXT NOT NULL,
+            created_at   TEXT NOT NULL,
+            engine_used  TEXT,
+            proof_hash   TEXT,
+            data_exfiltrated INTEGER DEFAULT 0,
+            intent_confidence REAL,
+            outgoing_prompt_hash TEXT,
+            signing_version INTEGER,
+            actual_row_count INTEGER,
+            rewrite_method TEXT,
+            rewritten_query TEXT,
+            manifest_key_id TEXT,
+            evidence_json TEXT,
+            llm_provider TEXT
+        );
+        CREATE TABLE IF NOT EXISTS intent_rejections (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            prompt TEXT NOT NULL,
+            error TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS session_receipts (
+            id                       TEXT PRIMARY KEY,
+            started_at               TEXT NOT NULL,
+            closed_at                TEXT NOT NULL,
+            leaf_count               INTEGER NOT NULL,
+            merkle_root              TEXT NOT NULL,
+            anthropic_count          INTEGER NOT NULL DEFAULT 0,
+            openai_count             INTEGER NOT NULL DEFAULT 0,
+            signing_key_id           TEXT NOT NULL,
+            signing_key_host         TEXT NOT NULL,
+            signing_key_generated_at TEXT NOT NULL,
+            signature                TEXT NOT NULL,
+            schema_version           TEXT NOT NULL DEFAULT 'v1'
+        );
+        CREATE TABLE IF NOT EXISTS session_leaves (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL,
+            leaf_index INTEGER NOT NULL,
+            leaf_hash  TEXT NOT NULL,
+            req_hash   TEXT NOT NULL,
+            resp_hash  TEXT NOT NULL,
+            lane       TEXT NOT NULL,
+            provider   TEXT NOT NULL DEFAULT 'openai',
+            created_at TEXT NOT NULL,
+            UNIQUE (session_id, leaf_index)
+        );
+        PRAGMA user_version = 11;",
+    ).unwrap();
+
+    run_migration(&conn).unwrap();
+
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+    assert_eq!(version, 12, "v11→v12 migration must set user_version=12");
+
+    // Verify 4 new columns on receipts
+    for col in &["pii_categories_json", "controller_identity_json", "law_references_json", "session_id"] {
+        let count: i64 = conn.query_row(
+            &format!("SELECT COUNT(*) FROM pragma_table_info('receipts') WHERE name='{col}'"),
+            [],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(count, 1, "receipts.{col} must exist after v12 migration");
+    }
+
+    // Verify session_content_hash on session_receipts
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('session_receipts') WHERE name='session_content_hash'",
+        [],
+        |r| r.get(0),
+    ).unwrap();
+    assert_eq!(count, 1, "session_receipts.session_content_hash must exist after v12 migration");
+}
+
+// ── G21: v12 compliance JSON columns round-trip through insert_receipt / get_receipt ─
+
+#[test]
+fn test_compliance_json_columns_round_trip() {
+    let conn = open_in_memory().unwrap();
+    let mut r = sample_receipt("g21-compliance-uuid");
+    r.pii_categories_json = Some(r#"[{"category":"PERSON","count":2}]"#.to_owned());
+    r.controller_identity_json = Some(r#"{"name":"Acme","tax_id":"900-1","country":"CO"}"#.to_owned());
+    r.law_references_json = Some(r#"["Ley 1581 de 2012"]"#.to_owned());
+    insert_receipt(&conn, &r).unwrap();
+
+    let found = get_receipt(&conn, "g21-compliance-uuid").unwrap().unwrap();
+    assert_eq!(
+        found.pii_categories_json.as_deref(),
+        Some(r#"[{"category":"PERSON","count":2}]"#),
+        "pii_categories_json must round-trip through insert_receipt → get_receipt"
+    );
+    assert_eq!(
+        found.controller_identity_json.as_deref(),
+        Some(r#"{"name":"Acme","tax_id":"900-1","country":"CO"}"#),
+        "controller_identity_json must round-trip"
+    );
+    assert_eq!(
+        found.law_references_json.as_deref(),
+        Some(r#"["Ley 1581 de 2012"]"#),
+        "law_references_json must round-trip"
+    );
+
+    // list_receipts must also return the compliance columns
+    let list = list_receipts(&conn, 50).unwrap();
+    let row = list.iter().find(|r| r.id == "g21-compliance-uuid").unwrap();
+    assert_eq!(row.pii_categories_json, r.pii_categories_json, "list_receipts must return pii_categories_json");
+    assert_eq!(row.controller_identity_json, r.controller_identity_json, "list_receipts must return controller_identity_json");
+    assert_eq!(row.law_references_json, r.law_references_json, "list_receipts must return law_references_json");
+}
+
+// ── G7: insert_receipt with session_id round-trips through DB ─────────────────
+
+#[test]
+fn test_session_id_round_trips_through_receipt() {
+    let conn = open_in_memory().unwrap();
+    let mut r = sample_receipt("g7-session-id-uuid");
+    r.session_id = Some("ses-abc-123".to_owned());
+    insert_receipt(&conn, &r).unwrap();
+
+    let found = get_receipt(&conn, "g7-session-id-uuid").unwrap().unwrap();
+    assert_eq!(
+        found.session_id,
+        Some("ses-abc-123".to_owned()),
+        "session_id must round-trip through insert_receipt → get_receipt"
+    );
+
+    // Verify list_receipts also returns session_id
+    let list = list_receipts(&conn, 50).unwrap();
+    let row = list.iter().find(|r| r.id == "g7-session-id-uuid").unwrap();
+    assert_eq!(row.session_id, Some("ses-abc-123".to_owned()), "list_receipts must return session_id");
 }

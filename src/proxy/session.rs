@@ -15,7 +15,7 @@
 //! Each leaf append acquires the inner `TokioMutex<Session>`. At pilot scale (< 50
 //! concurrent requests) this is fine. Channel-based lockless recording is deferred.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::extract::State;
@@ -53,6 +53,10 @@ pub struct Session {
     pub started_at: chrono::DateTime<Utc>,
     /// When the last leaf was recorded (for idle timeout).
     pub last_leaf_at: chrono::DateTime<Utc>,
+    /// Accumulated anonymized token set for session_content_hash computation.
+    /// Tokens are [[Z:xxxx:n]] strings from the PII anonymizer vault.
+    /// Drained at close_and_sign — not persisted across restarts.
+    pub token_set: HashSet<String>,
 }
 
 impl Default for Session {
@@ -71,6 +75,7 @@ impl Session {
             openai_count: 0,
             started_at: now,
             last_leaf_at: now,
+            token_set: HashSet::new(),
         }
     }
 
@@ -111,6 +116,10 @@ pub fn new_session_store() -> SessionStore {
 /// `store_key`: API key bearer token, or `"__global__"` for unauthenticated requests.
 /// `provider`: `"anthropic"` or `"openai"`.
 /// `lane`: `"fast"`, `"zk"`, `"general"`, or `"passthrough"`.
+/// `tokens`: anonymized PII tokens from the anonymizer vault for this request.
+///           Pass `Some(tokens)` from general_lane when anonymizer is active,
+///           `None` for fast_lane and passthrough (no anonymized tokens).
+#[allow(clippy::too_many_arguments)] // all 8 params are required; a builder struct would be over-engineered for this internal helper
 pub async fn record_leaf(
     store: &SessionStore,
     db: &std::sync::Mutex<Connection>,
@@ -119,7 +128,8 @@ pub async fn record_leaf(
     resp_hash: &[u8; 32],
     provider: &str,
     lane: &str,
-) -> Option<u64> /* returns leaf_index on success */ {
+    tokens: Option<Vec<String>>,
+) -> Option<(u64, String)> /* returns (leaf_index, session_id) on success */ {
     // Insert if absent AND clone the Arc in a single lock scope — prevents a
     // TOCTOU window where close_and_sign could remove the entry between the
     // two separate lock scopes that were here before.
@@ -140,6 +150,10 @@ pub async fn record_leaf(
     match provider {
         "anthropic" => session.anthropic_count += 1,
         _ => session.openai_count += 1,
+    }
+    // Accumulate anonymized tokens for session_content_hash computation.
+    if let Some(toks) = tokens {
+        session.token_set.extend(toks);
     }
 
     let req_hex = hex::encode(req_hash);
@@ -171,7 +185,7 @@ pub async fn record_leaf(
         return None;
     }
 
-    Some(leaf_index)
+    Some((leaf_index, session_id))
 }
 
 // ---------------------------------------------------------------------------
@@ -215,7 +229,22 @@ pub async fn close_and_sign(
     let started_at = session.started_at.to_rfc3339();
     let closed_at = Utc::now().to_rfc3339();
 
-    // Canonical signature payload (v0.21 format):
+    // Compute session_content_hash: SHA-256(sorted_tokens.join("\n")).
+    // Only populated when at least one request accumulated anonymized tokens.
+    // Binds the set of anonymized PII tokens into the Ed25519 signature.
+    let session_content_hash: Option<String> = if session.token_set.is_empty() {
+        None
+    } else {
+        use sha2::{Digest, Sha256};
+        let mut sorted_tokens: Vec<&str> = session.token_set.iter().map(|s| s.as_str()).collect();
+        sorted_tokens.sort_unstable();
+        let payload = sorted_tokens.join("\n");
+        let hash = Sha256::digest(payload.as_bytes());
+        Some(hex::encode(hash))
+    };
+    let schema_version = if session_content_hash.is_some() { "v2" } else { "v1" };
+
+    // Canonical signature payload (v0.21 / schema_version v1 format):
     // merkle_root (32 bytes)
     // || session_id (UTF-8)
     // || leaf_count (u64 LE)
@@ -223,6 +252,8 @@ pub async fn close_and_sign(
     // || anthropic_count (u64 LE)
     // || "openai:" (7 bytes)
     // || openai_count (u64 LE)
+    // [schema_version v2 addition:]
+    // || session_content_hash bytes (32 bytes, SHA-256 raw, only when Some)
     let mut sig_payload = Vec::new();
     sig_payload.extend_from_slice(&root);
     sig_payload.extend_from_slice(session_id.as_bytes());
@@ -231,6 +262,12 @@ pub async fn close_and_sign(
     sig_payload.extend_from_slice(&anthropic_count.to_le_bytes());
     sig_payload.extend_from_slice(b"openai:");
     sig_payload.extend_from_slice(&openai_count.to_le_bytes());
+    if let Some(ref hash_hex) = session_content_hash {
+        // Append raw SHA-256 bytes (decode from hex we just computed).
+        if let Ok(hash_bytes) = hex::decode(hash_hex) {
+            sig_payload.extend_from_slice(&hash_bytes);
+        }
+    }
 
     let signature = signing_key.sign(&sig_payload);
     let sig_hex = hex::encode(signature.to_bytes());
@@ -249,6 +286,8 @@ pub async fn close_and_sign(
         signing_key_host,
         signing_key_generated_at,
         &sig_hex,
+        session_content_hash.as_deref(),
+        schema_version,
     );
 
     match result {
@@ -308,17 +347,21 @@ fn write_session_receipt(
     signing_key_host: &str,
     signing_key_generated_at: &str,
     signature: &str,
+    session_content_hash: Option<&str>,
+    schema_version: &str,
 ) -> anyhow::Result<()> {
     conn.execute(
         "INSERT INTO session_receipts
             (id, started_at, closed_at, leaf_count, merkle_root,
              anthropic_count, openai_count, signing_key_id,
-             signing_key_host, signing_key_generated_at, signature, schema_version)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'v1')",
+             signing_key_host, signing_key_generated_at, signature,
+             schema_version, session_content_hash)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         rusqlite::params![
             session_id, started_at, closed_at, leaf_count, merkle_root_hex,
             anthropic_count, openai_count, signing_key_id,
             signing_key_host, signing_key_generated_at, signature,
+            schema_version, session_content_hash,
         ],
     )
     .map_err(|e| anyhow::anyhow!("write_session_receipt: {}", e))?;
@@ -339,12 +382,19 @@ pub struct SessionReceiptRow {
     pub openai_count: u64,
     pub signing_key_id: String,
     pub signature: String,
+    /// Schema version: "v1" = no token set, "v2" = session_content_hash committed.
+    /// Required by external verifiers to reconstruct the correct sig_payload.
+    pub schema_version: String,
+    /// SHA-256(sorted anonymized tokens) committed into the v2 Ed25519 sig payload.
+    /// None for v1 sessions (anonymizer off or FastLane-only session).
+    pub session_content_hash: Option<String>,
 }
 
 pub fn get_latest_session_receipt(conn: &Connection) -> anyhow::Result<Option<SessionReceiptRow>> {
     let mut stmt = conn.prepare(
         "SELECT id, started_at, closed_at, leaf_count, merkle_root,
-                anthropic_count, openai_count, signing_key_id, signature
+                anthropic_count, openai_count, signing_key_id, signature,
+                COALESCE(schema_version, 'v1'), session_content_hash
          FROM session_receipts
          ORDER BY closed_at DESC
          LIMIT 1"
@@ -361,6 +411,8 @@ pub fn get_latest_session_receipt(conn: &Connection) -> anyhow::Result<Option<Se
             openai_count: row.get::<_, i64>(6)? as u64,
             signing_key_id: row.get(7)?,
             signature: row.get(8)?,
+            schema_version: row.get(9)?,
+            session_content_hash: row.get(10)?,
         }))
     } else {
         Ok(None)
@@ -370,7 +422,8 @@ pub fn get_latest_session_receipt(conn: &Connection) -> anyhow::Result<Option<Se
 pub fn list_session_receipts(conn: &Connection, limit: usize) -> anyhow::Result<Vec<SessionReceiptRow>> {
     let mut stmt = conn.prepare(
         "SELECT id, started_at, closed_at, leaf_count, merkle_root,
-                anthropic_count, openai_count, signing_key_id, signature
+                anthropic_count, openai_count, signing_key_id, signature,
+                COALESCE(schema_version, 'v1'), session_content_hash
          FROM session_receipts
          ORDER BY closed_at DESC
          LIMIT ?1"
@@ -388,6 +441,8 @@ pub fn list_session_receipts(conn: &Connection, limit: usize) -> anyhow::Result<
             openai_count: row.get::<_, i64>(6)? as u64,
             signing_key_id: row.get(7)?,
             signature: row.get(8)?,
+            schema_version: row.get(9)?,
+            session_content_hash: row.get(10)?,
         });
     }
     Ok(results)
@@ -422,7 +477,8 @@ pub fn get_session_leaves(conn: &Connection, session_id: &str) -> anyhow::Result
 pub fn get_session_receipt_by_id(conn: &Connection, session_id: &str) -> anyhow::Result<Option<SessionReceiptRow>> {
     let mut stmt = conn.prepare(
         "SELECT id, started_at, closed_at, leaf_count, merkle_root,
-                anthropic_count, openai_count, signing_key_id, signature
+                anthropic_count, openai_count, signing_key_id, signature,
+                COALESCE(schema_version, 'v1'), session_content_hash
          FROM session_receipts
          WHERE id = ?1"
     )?;
@@ -438,6 +494,8 @@ pub fn get_session_receipt_by_id(conn: &Connection, session_id: &str) -> anyhow:
             openai_count: row.get::<_, i64>(6)? as u64,
             signing_key_id: row.get(7)?,
             signature: row.get(8)?,
+            schema_version: row.get(9)?,
+            session_content_hash: row.get(10)?,
         }))
     } else {
         Ok(None)

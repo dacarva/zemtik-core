@@ -1,5 +1,6 @@
 use zemtik::anonymizer::{
     deanonymize, make_token, regex_anonymize, count_dropped_tokens, count_tokens_injected,
+    anonymize_conversation, new_vault_store,
     Vault, VaultEntry, AuditMeta, SYSTEM_PROMPT_INJECT,
 };
 use zemtik::entity_hashes::type_hash;
@@ -483,4 +484,51 @@ fn regex_anonymize_uy_ci_dash() {
     regex_anonymize(text, &["UY_CI"], &mut vault, &mut counter);
     assert_eq!(vault.len(), 1, "UY_CI dash format must be detected");
     assert_eq!(vault[0].entity_type, "UY_CI");
+}
+
+// ── G10: AuditMeta.per_category_counts populated from vault ──────────────────
+
+#[tokio::test]
+async fn audit_meta_per_category_counts_from_anonymize_conversation() {
+    use serde_json::json;
+
+    let vault_store = new_vault_store();
+
+    // Two PERSON names + one RUT (CO_NIT) in the prompt.
+    // The regex backend detects CO_NIT but not generic PERSON — so we use CO_NIT
+    // (which regex does detect) to verify per_category_counts.
+    let messages = vec![
+        json!({
+            "role": "user",
+            "content": "Contact NIT 900.123.456-7 or NIT 800.234.567-8 about org 901.345.678-9."
+        })
+    ];
+
+    let (_anon_msgs, vault, meta) = anonymize_conversation(
+        &messages,
+        "test-session-g10",
+        None,             // no gRPC sidecar
+        "CO_NIT",         // only detect CO_NIT entries
+        1500,
+        true,             // fallback_regex = true
+        "http://localhost:50051",
+    )
+    .await
+    .expect("anonymize_conversation must succeed with regex fallback");
+
+    // Verify vault has exactly 3 CO_NIT entries
+    let nit_count = vault.iter().filter(|e| e.entity_type == "CO_NIT").count();
+    assert_eq!(nit_count, 3, "regex must detect 3 CO_NIT entries");
+
+    // Verify per_category_counts reflects the vault
+    assert_eq!(
+        meta.per_category_counts.get("CO_NIT").copied().unwrap_or(0),
+        3,
+        "per_category_counts[CO_NIT] must equal 3 (PERSON×2 analog via CO_NIT)"
+    );
+    assert_eq!(
+        meta.per_category_counts.len(),
+        1,
+        "only CO_NIT in this session — 1 key in per_category_counts"
+    );
 }

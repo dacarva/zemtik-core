@@ -174,7 +174,10 @@ pub(in crate::proxy) fn render_verify_page(r: &receipts::Receipt) -> String {
         ))
         .unwrap_or_default();
 
-    let back_link = r#"<p class="back-link"><a href="/receipts">← All receipts</a></p>"#;
+    let back_link = format!(
+        r#"<p class="back-link"><a href="/receipts">← All receipts</a> &nbsp;·&nbsp; <a href="/evidence/{}/report">📄 DPO Evidence Report</a></p>"#,
+        html_escape(&r.id)
+    );
 
     format!(
         r#"<!DOCTYPE html>

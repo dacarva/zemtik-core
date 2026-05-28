@@ -341,6 +341,22 @@ Sidecar-detected types (`PERSON`, `ORG`, `LOCATION`) require the Python sidecar 
 
 ---
 
+### Controller identity and compliance (v0.26.0+)
+
+Used to populate `controller_identity` and `law_references` in EvidencePack v4, and to render the DPO Evidence Report (`GET /evidence/{id}/report`).
+
+| Variable | Default | Values | Description |
+|----------|---------|--------|-------------|
+| `ZEMTIK_CONTROLLER_COMPANY_NAME` | — | string | Legal name of the data controller organization (e.g. `"Acme Corp S.A.S."`). |
+| `ZEMTIK_CONTROLLER_TAX_ID` | — | string | Tax ID / NIT / CIF of the data controller (e.g. `"900.123.456-7"`). |
+| `ZEMTIK_CONTROLLER_JURISDICTION` | — | ISO 3166-1 alpha-2 | Country code of the primary jurisdiction (e.g. `"CO"`, `"DE"`, `"BR"`). Controls jurisdiction-adaptive formatting in the DPO report. |
+| `ZEMTIK_GDPR_ARTICLE` | — | string | GDPR article citation to include in `law_references` (e.g. `"GDPR Art. 25"`). Ignored when jurisdiction is not EU/EEA. |
+| `ZEMTIK_APPLICABLE_LAWS` | — | Comma-separated strings | Additional regulatory references included in `law_references` (e.g. `"Ley 1581 de 2012,Decreto 1377 de 2013"`). |
+
+All five vars are optional. When unset, `controller_identity` and `law_references` are absent from the EvidencePack and the DPO report renders with empty controller and law sections.
+
+---
+
 ### Startup validation (v0.9.1+)
 
 | Variable | Default | Values | Description |

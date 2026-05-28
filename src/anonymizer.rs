@@ -77,6 +77,9 @@ pub struct AuditMeta {
     pub entity_types: Vec<String>,
     pub sidecar_used: bool,
     pub sidecar_ms: u64,
+    /// Count per entity type, e.g. {"PERSON": 2, "ORG": 1}.
+    /// Used to populate EvidencePack v4 pii_category_breakdown.
+    pub per_category_counts: HashMap<String, usize>,
 }
 
 // ---------------------------------------------------------------------------
@@ -471,6 +474,10 @@ pub async fn anonymize_conversation(
 
     meta.entities_found = vault.len();
     meta.entity_types = vault.iter().map(|e| e.entity_type.clone()).collect::<std::collections::HashSet<_>>().into_iter().collect();
+    meta.per_category_counts = vault.iter().fold(HashMap::new(), |mut m, e| {
+        *m.entry(e.entity_type.clone()).or_insert(0) += 1;
+        m
+    });
 
     // Build lookup: message_index → (anonymized_text, is_parts_array)
     // Using message index (not user-message counter) fixes P1 index mismatch when

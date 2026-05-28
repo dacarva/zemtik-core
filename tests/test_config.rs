@@ -668,3 +668,115 @@ fn intent_gate_max_chars_non_integer_is_rejected() {
     let result = load_from_sources(None, &e, &default_cli());
     assert!(result.is_err(), "non-integer ZEMTIK_INTENT_SUBSTRING_GATE_MAX_CHARS must be rejected");
 }
+
+// ── G8: All 3 ZEMTIK_CONTROLLER_* vars → ControllerIdentity populated ────────
+
+#[test]
+fn controller_identity_all_three_vars_populated() {
+    use zemtik::types::ControllerIdentity;
+    let e = env(&[
+        ("ZEMTIK_CONTROLLER_NAME", "Acme Corp"),
+        ("ZEMTIK_CONTROLLER_TAX_ID", "900-123-456-1"),
+        ("ZEMTIK_CONTROLLER_COUNTRY", "CO"),
+    ]);
+    let config = load_from_sources(None, &e, &default_cli()).unwrap();
+    let ci: Option<ControllerIdentity> = config.controller_identity();
+    assert!(ci.is_some(), "all 3 vars must produce Some(ControllerIdentity)");
+    let ci = ci.unwrap();
+    assert_eq!(ci.name, "Acme Corp");
+    assert_eq!(ci.tax_id, "900-123-456-1");
+    assert_eq!(ci.country, "CO");
+}
+
+#[test]
+fn controller_identity_missing_one_var_returns_none() {
+    let e = env(&[
+        ("ZEMTIK_CONTROLLER_NAME", "Acme Corp"),
+        ("ZEMTIK_CONTROLLER_COUNTRY", "CO"),
+        // TAX_ID intentionally omitted
+    ]);
+    let config = load_from_sources(None, &e, &default_cli()).unwrap();
+    let ci = config.controller_identity();
+    assert!(ci.is_none(), "missing one var must return None from controller_identity()");
+}
+
+#[test]
+fn controller_identity_none_when_not_configured() {
+    let config = load_from_sources(None, &env(&[]), &default_cli()).unwrap();
+    let ci = config.controller_identity();
+    assert!(ci.is_none(), "no ZEMTIK_CONTROLLER_* vars must return None");
+}
+
+// ── G22: controller_identity() returns None when any var is whitespace-only ────
+
+#[test]
+fn controller_identity_whitespace_only_returns_none() {
+    // All three vars set but one is whitespace-only → treated as not-set → None
+    let e = env(&[
+        ("ZEMTIK_CONTROLLER_NAME", "Acme Corp"),
+        ("ZEMTIK_CONTROLLER_TAX_ID", "   "),   // whitespace-only → stripped to empty
+        ("ZEMTIK_CONTROLLER_COUNTRY", "CO"),
+    ]);
+    let config = load_from_sources(None, &e, &default_cli()).unwrap();
+    let ci = config.controller_identity();
+    // TAX_ID env var is whitespace-only → trimmed to empty → not stored → count < 3 → None
+    assert!(ci.is_none(), "whitespace-only var must cause controller_identity() to return None");
+}
+
+// ── G9: TableConfig with law_references array → 2 entries; absent → empty vec ─
+
+#[test]
+fn table_config_law_references_populated_from_json() {
+    let json = r#"{
+        "fiscal_year_offset_months": 0,
+        "tables": {
+            "test_table": {
+                "sensitivity": "low",
+                "description": "test",
+                "example_prompts": ["query"],
+                "value_column": "amount",
+                "timestamp_column": "ts",
+                "agg_fn": "SUM",
+                "metric_label": "total",
+                "law_references": ["Ley 1581 de 2012", "Decreto 1074 de 2015"]
+            }
+        }
+    }"#;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("schema.json");
+    std::fs::write(&path, json).unwrap();
+    let (schema, _) = zemtik::config::load_schema_config(&path).unwrap();
+    let table = schema.tables.get("test_table").unwrap();
+    assert_eq!(
+        table.law_references,
+        vec!["Ley 1581 de 2012", "Decreto 1074 de 2015"],
+        "law_references must be populated from JSON"
+    );
+}
+
+#[test]
+fn table_config_law_references_defaults_to_empty() {
+    let json = r#"{
+        "fiscal_year_offset_months": 0,
+        "tables": {
+            "minimal_table": {
+                "sensitivity": "low",
+                "description": "test",
+                "example_prompts": ["query"],
+                "value_column": "v",
+                "timestamp_column": "ts",
+                "agg_fn": "SUM",
+                "metric_label": "total"
+            }
+        }
+    }"#;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("schema.json");
+    std::fs::write(&path, json).unwrap();
+    let (schema, _) = zemtik::config::load_schema_config(&path).unwrap();
+    let table = schema.tables.get("minimal_table").unwrap();
+    assert!(
+        table.law_references.is_empty(),
+        "absent law_references must default to empty vec"
+    );
+}

@@ -14,7 +14,7 @@ Every query Zemtik intercepts produces an **Evidence Pack**: a machine-readable 
 
 > *"What computation ran, what data stayed inside the institution's infrastructure, and how can I verify that cryptographically?"*
 
-Evidence Packs are version-stamped. This guide covers **Evidence Pack v3** (`evidence_version: 3`), introduced in v0.13.2.
+Evidence Packs are version-stamped. This guide covers **Evidence Pack v4** (`evidence_version: 4`), introduced in v0.26.0. Earlier v3 packs remain valid; the new fields are absent on older receipts.
 
 ---
 
@@ -53,11 +53,11 @@ Zemtik routes queries to one of two engines based on the data sensitivity classi
 
 ## Reading an Evidence Pack
 
-A typical Evidence Pack (FastLane, v3) looks like this:
+A typical Evidence Pack (FastLane, v4) looks like this:
 
 ```json
 {
-  "evidence_version": 3,
+  "evidence_version": 4,
   "engine_used": "fast_lane",
   "engine": "FastLane",
   "data_exfiltrated": 0,
@@ -68,11 +68,16 @@ A typical Evidence Pack (FastLane, v3) looks like this:
   "row_count": 127,
   "actual_row_count": null,
   "receipt_id": "550e8400-e29b-41d4-a716-446655440000",
+  "session_id": "sess-7c3f9a12...",
   "timestamp": "2026-04-15T14:30:00Z",
   "key_id": "7f3a91b2...",
   "schema_config_hash": "d4e5f6a7...",
   "zemtik_confidence": 0.95,
   "outgoing_prompt_hash": "c9b8a7f6...",
+  "pii_category_breakdown": {"PERSON": 3, "CO_CEDULA": 1},
+  "session_content_hash": "e7f8a9b0c1d2...",
+  "controller_identity": {"company_name": "Acme Corp", "tax_id": "900.123.456-7", "jurisdiction": "CO"},
+  "law_references": ["GDPR Art. 25", "Ley 1581 de 2012"],
   "human_summary": "Aggregated 127 rows from 'aws_spend' into a single SUM attested by Zemtik (Ed25519). No individual records left the institution's infrastructure.",
   "checks_performed": [
     "intent_classification",
@@ -176,6 +181,46 @@ Unique UUIDv4 for this computation. Allows cross-reference with:
 - The proof bundle (for ZK SlowLane)
 - Any downstream audit log the institution maintains
 
+---
+
+### `session_id` (v4+)
+
+The session identifier that groups all Evidence Packs from a single conversation. Links individual query receipts back to the Merkle session receipt. Absent on receipts produced before a session was opened.
+
+---
+
+### `pii_category_breakdown` (v4+)
+
+JSON object mapping each detected PII entity type to the count of tokens replaced during anonymization for this request (e.g. `{"PERSON": 3, "CO_CEDULA": 1}`). Present only when the anonymizer is enabled (`ZEMTIK_ANONYMIZER_ENABLED=true`). Absent or null when the anonymizer is disabled or no PII was detected.
+
+Use this field to verify that the anonymizer ran and to identify which categories of personal data were present in the prompt before Zemtik tokenized them.
+
+---
+
+### `session_content_hash` (v4+)
+
+SHA-256 of all PII tokens accumulated across the session up to and including this request. Appended to the Ed25519 signature payload (schema_version v2). Allows auditors to verify that the anonymizer processed a consistent, tamper-evident token set over the lifetime of a session.
+
+To verify: reconstruct the v2 sig payload (13 original fields + `session_content_hash` bytes) and re-verify the Ed25519 signature with the institution's public key.
+
+---
+
+### `controller_identity` (v4+)
+
+JSON object identifying the data controller: `company_name`, `tax_id`, and `jurisdiction` (ISO 3166-1 alpha-2 country code). Populated from `ZEMTIK_CONTROLLER_COMPANY_NAME`, `ZEMTIK_CONTROLLER_TAX_ID`, and `ZEMTIK_CONTROLLER_JURISDICTION` env vars. Absent if those vars are not set.
+
+Required for DPO Evidence Reports (see below). Confirms the institutional identity responsible for the data processing activity.
+
+---
+
+### `law_references` (v4+)
+
+JSON array of applicable legal framework references (e.g. `["GDPR Art. 25", "Ley 1581 de 2012"]`). Populated from `ZEMTIK_GDPR_ARTICLE` and `ZEMTIK_APPLICABLE_LAWS` env vars. Absent if not configured.
+
+Allows auditors and DPOs to immediately map each Evidence Pack to the specific regulatory obligations the institution claims compliance with.
+
+---
+
 For a full list of all receipts, open `http://<proxy-host>:4000/receipts` — the page shows up to 100 most recent receipts with engine badges, table names, aggregates (thousands-separated), and timestamps. Each row links to its detail page.
 
 For a detailed view of a specific receipt, open `http://<proxy-host>:4000/verify/<receipt_id>` — the page shows proof status badge, verified aggregate, table, `human_summary` narrative, ordered `checks_performed` list, attestation hash, and a collapsible raw Evidence Pack JSON accordion. For receipts from proxy v0.13.4 or later, all fields are read directly from the `evidence_json` column stored in `~/.zemtik/receipts.db` (migration v9). Earlier receipts fall back to the ZK bundle file.
@@ -246,6 +291,34 @@ If you are conducting a compliance review, these questions will help you assess 
 
 ---
 
+## DPO Evidence Report (v0.26.0+)
+
+`GET /evidence/{receipt_id}/report` returns a self-contained HTML document suitable for attaching to a DPO audit package or regulatory response. The endpoint is protected by `ZEMTIK_PROXY_API_KEY` (same gate as `/receipts` and `/verify/{id}`).
+
+**What the report contains:**
+
+- Controller identity block (`company_name`, `tax_id`, `jurisdiction`) from `controller_identity`
+- Applicable law references from `law_references` (jurisdiction-adaptive — if `jurisdiction=CO`, Colombian law citations are highlighted)
+- Full Evidence Pack fields rendered in audit-friendly layout
+- PII category breakdown table (counts per entity type)
+- `session_content_hash` with verification instructions
+- Ed25519 attestation hash and public key fingerprint
+- `checks_performed` list with pass/fail badges
+
+**Access:**
+
+```bash
+curl -H "Authorization: Bearer $ZEMTIK_PROXY_API_KEY" \
+  http://<proxy-host>:4000/evidence/<receipt_id>/report \
+  -o dpo_report_<receipt_id>.html
+```
+
+The report is self-contained (inline CSS, no external resources) — safe to email or attach to a regulatory filing.
+
+**Prerequisites:** `ZEMTIK_CONTROLLER_COMPANY_NAME`, `ZEMTIK_CONTROLLER_TAX_ID`, and `ZEMTIK_CONTROLLER_JURISDICTION` must be set, or the `controller_identity` block will be empty. Configure `ZEMTIK_APPLICABLE_LAWS` to pre-populate the law references section.
+
+---
+
 ## Gathering Evidence for a Specific Incident
 
 If you know the `receipt_id` of the MCP call in question (e.g., from a log or user report):
@@ -288,6 +361,7 @@ The following is a preliminary mapping of Evidence Pack fields to SOC 2 Trust Se
 | v1 | Initial release: `engine_used`, `attestation_hash`, `proof_hash`, `data_exfiltrated`, `row_count`, `receipt_id` |
 | v2 | Added `actual_row_count` (real rows vs padding in ZK proofs), AVG dual-proof support |
 | v3 | Added `human_summary` (plain-language narrative) and `checks_performed` (ordered check list). AVG produces 11 checks (corrected from initial 9-check claim that omitted COUNT circuit signing/commitment steps). |
+| v4 | Added 5 compliance fields: `pii_category_breakdown`, `session_content_hash`, `controller_identity`, `law_references`, `session_id`. Ed25519 sig payload bumped to schema_version v2 (appends `session_content_hash`). New `GET /evidence/{id}/report` DPO HTML endpoint. |
 
 ---
 

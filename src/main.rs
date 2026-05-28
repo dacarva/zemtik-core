@@ -361,7 +361,10 @@ fn run_receipt_verify(config: config::AppConfig, session_id: &str) -> anyhow::Re
         sk.verifying_key()
     };
 
-    // Reconstruct canonical signature payload (v0.21 format)
+    // Reconstruct canonical signature payload.
+    // schema_version v1 (default): merkle_root || session_id || leaf_count || "anthropic:" ||
+    //   anthropic_count || "openai:" || openai_count
+    // schema_version v2 (anonymizer-backed sessions): v1 payload || session_content_hash (32 raw SHA-256 bytes)
     let mut sig_payload = Vec::new();
     sig_payload.extend_from_slice(&computed_root);
     sig_payload.extend_from_slice(session_id.as_bytes());
@@ -370,6 +373,20 @@ fn run_receipt_verify(config: config::AppConfig, session_id: &str) -> anyhow::Re
     sig_payload.extend_from_slice(&receipt.anthropic_count.to_le_bytes());
     sig_payload.extend_from_slice(b"openai:");
     sig_payload.extend_from_slice(&receipt.openai_count.to_le_bytes());
+    // v2: append raw SHA-256 bytes of session_content_hash (32 bytes).
+    if receipt.schema_version == "v2" {
+        if let Some(ref hash_hex) = receipt.session_content_hash {
+            let hash_bytes = hex::decode(hash_hex)
+                .context("decode session_content_hash hex for v2 sig payload")?;
+            sig_payload.extend_from_slice(&hash_bytes);
+        } else {
+            anyhow::bail!(
+                "ERROR: Receipt has schema_version=v2 but session_content_hash is NULL in DB. \
+                 The signature cannot be reconstructed. This indicates a bug during session \
+                 close — please file a bug report."
+            );
+        }
+    }
 
     let sig_bytes = hex::decode(&receipt.signature).context("decode signature hex")?;
     let sig_arr: [u8; 64] = sig_bytes.as_slice().try_into()
