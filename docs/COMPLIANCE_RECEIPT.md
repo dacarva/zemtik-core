@@ -130,6 +130,28 @@ This field is designed to be copy-pasted into an audit leave-behind or complianc
 
 For FastLane queries (v0.25.0+), four checks are always present. For historical ZK SlowLane SUM/COUNT queries (pre-v0.25.0), six checks were present. For historical AVG composite queries, eleven checks were present: two complete ZK circuits (SUM: sign→commit→prove→verify, COUNT: sign→commit→prove→verify) plus the division attestation step.
 
+### `session_content_hash` (v4+)
+
+SHA-256 of all PII tokens accumulated across the session up to and including this request. Appended to the Ed25519 signature payload when `schema_version = 2` (v0.26.0+). Allows cross-session tamper detection: if any token in the session vault was altered, the hash and therefore the signature will not verify.
+
+Present only when the anonymizer is enabled and a session is active. Absent on pre-v4 receipts.
+
+### `pii_category_breakdown` (v4+)
+
+JSON object mapping each PII entity type to the number of tokens replaced in this request (e.g. `{"PERSON": 2, "CO_NIT": 1}`). Present when the anonymizer is enabled. Absent or null otherwise.
+
+### `controller_identity` (v4+)
+
+JSON object with `company_name`, `tax_id`, `jurisdiction`. Populated from `ZEMTIK_CONTROLLER_*` env vars. Used in the DPO Evidence Report.
+
+### `law_references` (v4+)
+
+JSON array of applicable regulatory references. Populated from `ZEMTIK_GDPR_ARTICLE` and `ZEMTIK_APPLICABLE_LAWS`. Used in the DPO Evidence Report.
+
+### `session_id` (v4+)
+
+Session identifier linking this receipt to a Merkle session. Matches the `session_id` in `session_receipts` table.
+
 ### `zemtik_confidence`
 
 Intent matching confidence score (0.0–1.0). For the regex backend, this is always 1.0 (exact substring match). For the embedding backend, this is the cosine similarity between the prompt and the matched table's description vector.
@@ -176,3 +198,13 @@ zemtik verify path/to/bundle.zip
 ```
 
 This runs `bb verify` on the UltraHonk proof using the public verification key. A `VALID` result confirms that the aggregate was computed inside the zero-knowledge circuit — no individual records could have been exposed without invalidating the proof.
+
+## Verifying a v2 FastLane Sig (v0.26.0+)
+
+Receipts produced with schema_version v2 include `session_content_hash` in the Ed25519 signature payload. The CLI verifier (`zemtik receipt verify`) supports v2 automatically:
+
+```bash
+zemtik receipt verify --id <receipt_id>
+```
+
+The verifier detects `schema_version` in the receipt row and appends `session_content_hash` bytes to the payload before verifying the signature. v1 receipts are verified with the original 13-field payload unchanged. Mixing v1 and v2 receipts in the same audit DB is safe — the verifier selects the correct path per receipt.
