@@ -20,11 +20,52 @@ use crate::receipts;
 // rusqlite::params! used in handle_evidence_report
 use rusqlite;
 
+// ---------------------------------------------------------------------------
+// UI page auth helper (S6)
+// ---------------------------------------------------------------------------
+
+/// When ZEMTIK_PROXY_API_KEY is set, the UI pages (/receipts, /verify/{id},
+/// /evidence/{id}/report) require the same bearer token. This prevents
+/// unauthenticated enumeration of receipt IDs and compliance metadata on
+/// deployments that expose the proxy on a routable address.
+///
+/// Returns Ok(()) if auth passes or proxy_api_key is unset.
+/// Returns Err(Response) with a 401 HTML response if auth fails.
+fn check_ui_auth(state: &Arc<ProxyState>, headers: &HeaderMap) -> Result<(), Response> {
+    if let Some(ref expected) = state.config.proxy_api_key {
+        if expected.is_empty() {
+            return Ok(());
+        }
+        let incoming = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .unwrap_or("");
+        if !constant_time_eq(incoming.as_bytes(), expected.as_bytes()) {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                Html(
+                    "<!DOCTYPE html><html><body><h1>401 Unauthorized</h1>\
+                     <p>This page requires <code>Authorization: Bearer &lt;ZEMTIK_PROXY_API_KEY&gt;</code>.</p>\
+                     </body></html>"
+                        .to_owned(),
+                ),
+            )
+                .into_response());
+        }
+    }
+    Ok(())
+}
+
 /// Serve the /verify/:id page — server-rendered HTML receipt.
 pub(super) async fn handle_verify(
     State(state): State<Arc<ProxyState>>,
+    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Response, ProxyError> {
+    if let Err(r) = check_ui_auth(&state, &headers) {
+        return Ok(r);
+    }
     let receipt = {
         let db_guard = state.receipts_db
             .lock()
@@ -43,7 +84,11 @@ pub(super) async fn handle_verify(
 /// Serve the /receipts page — browseable HTML list of all receipts.
 pub(super) async fn handle_receipts_list(
     State(state): State<Arc<ProxyState>>,
+    headers: HeaderMap,
 ) -> Result<Response, ProxyError> {
+    if let Err(r) = check_ui_auth(&state, &headers) {
+        return Ok(r);
+    }
     const PAGE_SIZE: usize = 100;
     let (list, total) = {
         let db_guard = state.receipts_db
@@ -522,8 +567,12 @@ pub(super) async fn handle_messages(
 /// Returns 404 if the receipt does not exist.
 pub(super) async fn handle_evidence_report(
     State(state): State<Arc<ProxyState>>,
+    headers: HeaderMap,
     Path(receipt_id): Path<String>,
 ) -> Response {
+    if let Err(r) = check_ui_auth(&state, &headers) {
+        return r;
+    }
     // 1. Fetch receipt row
     let receipt_row: Option<(String, Option<String>, Option<String>, Option<String>, Option<String>)> = {
         let conn = state.receipts_db.lock().unwrap_or_else(|e| e.into_inner());
@@ -555,10 +604,40 @@ pub(super) async fn handle_evidence_report(
         }
     };
 
-    // 2. Deserialize EvidencePack from evidence_json (if present)
-    let ev: Option<crate::types::EvidencePack> = evidence_json
-        .as_deref()
-        .and_then(|j| serde_json::from_str(j).ok());
+    // 2. Deserialize EvidencePack from evidence_json (if present).
+    // If evidence_json is present but unparseable (DB corruption, partial backfill),
+    // return an explicit data-unavailable page rather than a misleading "attested" report.
+    let ev: Option<crate::types::EvidencePack> = match evidence_json.as_deref() {
+        None => None,
+        Some(json_str) => match serde_json::from_str(json_str) {
+            Ok(ev) => Some(ev),
+            Err(parse_err) => {
+                eprintln!(
+                    "[WARN] handle_evidence_report: evidence_json for {} failed to parse: {}",
+                    receipt_id, parse_err
+                );
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Html(format!(
+                        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"UTF-8\">\
+                         <title>Evidence Data Unavailable</title>\
+                         <style>body{{font-family:system-ui,sans-serif;max-width:800px;margin:2rem auto;padding:1rem;}}\
+                         .warn{{background:#fef3c7;border-left:4px solid #d97706;padding:1rem 1.25rem;border-radius:4px;}}</style>\
+                         </head><body>\
+                         <h1>Evidence Data Unavailable</h1>\
+                         <div class=\"warn\">\
+                         <p><strong>Receipt <code>{}</code> exists but its evidence data could not be read.</strong></p>\
+                         <p>This may indicate a partial write or database issue. \
+                         The record has not been attested — do not use this page as a compliance artifact.</p>\
+                         </div>\
+                         <p><a href=\"/receipts\">&larr; All receipts</a></p>\
+                         </body></html>",
+                        html_escape(&receipt_id)
+                    )),
+                ).into_response();
+            }
+        },
+    };
 
     // 3. Fetch session_content_hash from session_db (if session_id is known).
     // `receipts.session_id` column is always NULL (written only into evidence_json JSON blob);
