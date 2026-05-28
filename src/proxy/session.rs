@@ -119,6 +119,7 @@ pub fn new_session_store() -> SessionStore {
 /// `tokens`: anonymized PII tokens from the anonymizer vault for this request.
 ///           Pass `Some(tokens)` from general_lane when anonymizer is active,
 ///           `None` for fast_lane and passthrough (no anonymized tokens).
+#[allow(clippy::too_many_arguments)] // all 8 params are required; a builder struct would be over-engineered for this internal helper
 pub async fn record_leaf(
     store: &SessionStore,
     db: &std::sync::Mutex<Connection>,

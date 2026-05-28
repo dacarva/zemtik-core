@@ -31,6 +31,7 @@ use rusqlite;
 ///
 /// Returns Ok(()) if auth passes or proxy_api_key is unset.
 /// Returns Err(Response) with a 401 HTML response if auth fails.
+#[allow(clippy::result_large_err)] // Axum Response is intentionally large; boxing adds no value here
 fn check_ui_auth(state: &Arc<ProxyState>, headers: &HeaderMap) -> Result<(), Response> {
     if let Some(ref expected) = state.config.proxy_api_key {
         if expected.is_empty() {
@@ -574,6 +575,7 @@ pub(super) async fn handle_evidence_report(
         return r;
     }
     // 1. Fetch receipt row
+    #[allow(clippy::type_complexity)] // inline query tuple; extracting a named type adds no clarity here
     let receipt_row: Option<(String, Option<String>, Option<String>, Option<String>, Option<String>)> = {
         let conn = state.receipts_db.lock().unwrap_or_else(|e| e.into_inner());
         conn.query_row(
