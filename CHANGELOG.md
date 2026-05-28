@@ -2,6 +2,33 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.26.0] - 2026-05-28
+
+### Added
+
+- **EvidencePack v4**: Five new compliance fields — `pii_category_breakdown` (anonymized entity counts per type), `session_content_hash` (SHA-256 commitment over the session's PII token set), `controller_identity` (legal entity name + tax ID + country), `law_references` (jurisdiction-specific regulation references from `schema_config.json`), and `session_id` (links the evidence pack to the Merkle session receipt). All fields use `#[serde(default)]` for backward compatibility with v3 JSON.
+- **`GET /evidence/{id}/report`**: Human-readable DPO Evidence Report HTML endpoint. Returns a self-contained HTML page (inline CSS, no external URLs) with a compliance summary, PII category breakdown, controller identity, cryptographic attestation hash, and jurisdiction-adaptive DPO prose. Returns 404 for unknown receipt IDs. Link added to the `/verify/{id}` page.
+- **`session_content_hash` in Merkle sessions**: `Session.token_set` accumulates anonymized PII tokens across leaves; `close_and_sign` computes `SHA-256(sorted_tokens.join("\n"))` and commits it into the Ed25519 sig payload (`schema_version = "v2"`). Verifiers can independently re-derive the hash from the anonymized token set.
+- **`ZEMTIK_CONTROLLER_*` env vars**: `ZEMTIK_CONTROLLER_NAME`, `ZEMTIK_CONTROLLER_TAX_ID`, `ZEMTIK_CONTROLLER_COUNTRY` configure the data controller identity shown in DPO evidence reports. All three must be set; a startup warning is emitted if only some are present.
+- **`AuditMeta.per_category_counts`**: Anonymizer now tracks entity counts per type (e.g., `{"PERSON": 2, "CO_NIT": 1}`) and forwards them to the `pii_category_breakdown` field in `EvidencePack`.
+- **DB migration v12**: Adds `pii_categories_json`, `controller_identity_json`, `law_references_json`, and `session_id` columns to `receipts`; adds `session_content_hash` column to `session_receipts`.
+- **`TableConfig.law_references`**: `schema_config.json` tables can now declare an array of law reference strings that are embedded in the `EvidencePack` and surfaced in the DPO report.
+- **docker-compose.yml**: Added `ZEMTIK_CONTROLLER_*` env var forwarding into the `zemtik` service container.
+
+### Fixed
+
+- **`zemtik receipt verify` — schema_version v2**: The CLI verifier now correctly reconstructs the v2 sig payload by appending `session_content_hash` bytes when `schema_version = "v2"`. Previously all anonymizer-backed sessions failed CLI verification silently.
+- **UI page authentication (S6)**: `/receipts`, `/verify/{id}`, and `/evidence/{id}/report` now require `Authorization: Bearer <ZEMTIK_PROXY_API_KEY>` when the key is set. Prevents unauthenticated enumeration of receipt IDs and compliance metadata on networked deployments.
+- **Evidence report data-unavailable guard**: `GET /evidence/{id}/report` now returns a visible 500 data-unavailable page (no attestation badge) when `evidence_json` cannot be parsed, instead of silently rendering a 200 OK report with blank fields and a "✓ Cryptographically attested" badge.
+- **FastLane `session_id` in HTTP response**: Fixed scope bug where `session_id_str` was captured inside an anonymous `{}` block and dropped before the evidence envelope was built. Clients now receive a non-null `evidence.session_id` UUID v4 in the response.
+- **FastLane `pii_category_breakdown`**: Anonymizer vault tokens are now captured and forwarded via `record_leaf` so the session Merkle tree and the evidence JSON both contain the full token set.
+- **XSS prevention in DPO report**: All dynamic fields in `handle_evidence_report` are now passed through `html_escape()`.
+- **`session_content_hash` lookup**: Handler now correctly falls back to `ev.session_id` when `receipts.session_id` column is NULL.
+- **`pii_category_breakdown` in general lane**: General lane now patches `evidence_json` with the computed PII category breakdown post-`record_leaf`.
+- **`SessionReceiptRow` exposes `schema_version` and `session_content_hash`**: Both fields are now read from DB and available via `session_cli::get_session_receipt_by_id`.
+- **Canada jurisdiction**: `dpo_law_sentence` now returns PIPEDA text for `"CA"` controller country instead of erroneously returning US CCPA text.
+- **docker-compose.yml**: `ZEMTIK_CONTROLLER_*` env vars are now forwarded into the container via the `environment:` block (were only host-side substituted before).
+
 ## [0.25.2] - 2026-05-26
 
 ### Fixed
